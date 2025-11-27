@@ -1,0 +1,2938 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <!-- 
+        VIEWPORT CONFIGURATION (Zoom Prevention):
+        - initial-scale=1.0: Start at 100% zoom
+        - maximum-scale=1.0: Prevent pinch-zoom beyond 100%
+        - minimum-scale=1.0: Prevent pinch-zoom below 100%
+        - user-scalable=no: Disable all user-initiated zooming
+        
+        This prevents double-tap zoom and pinch zoom at the browser level,
+        forcing users to use the camera FOV controls for magnification.
+    -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no">
+    <title>360° Panorama Viewer</title>
+    <!-- Google Fonts - Anton (bold Impact-style font) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Anton&display=swap" rel="stylesheet">
+    <!-- 
+        LIBRARY LOADING STRATEGY (Critical Foundation):
+        
+        Problem: model-viewer bundles Three.js v0.152.x internally. Loading a different 
+        Three.js version from CDN creates two separate THREE namespaces. When GLTFLoader 
+        (from external CDN) tries to use classes from one namespace while model-viewer 
+        uses another, prototype mismatches cause silent failures.
+        
+        Solution: Import Three.js v0.152.x as ES6 modules FIRST, expose globally, then
+        load model-viewer. This ensures all components (GLTFLoader, raycaster, camera, 
+        model-viewer) share the same Three.js runtime.
+        
+        Build Order:
+        1. Three.js core (v0.152.x)
+        2. GLTFLoader (v0.152.x)
+        3. Expose both on window object for non-module scripts
+        4. Load model-viewer (which will use its bundled Three.js but won't conflict)
+    -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.152.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.152.0/examples/jsm/"
+            }
+        }
+    </script>
+    <script type="module">
+        // Import Three.js v0.152.x to match model-viewer's bundled version
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        
+        // Expose globally so non-module scripts can access them
+        // This allows our polyline tool and raycasting code to use the same THREE instance
+        window.THREE = THREE;
+        window.GLTFLoader = GLTFLoader;
+        
+        console.log('✓ Three.js v0.152.x loaded and exposed globally');
+    </script>
+    
+    <!-- Load model-viewer AFTER Three.js is available globally -->
+    <script type="module" src="https://unpkg.com/@google/model-viewer/dist/model-viewer.min.js"></script>
+    <style>
+        /*
+            COMPREHENSIVE GESTURE BLOCKING (Multi-Platform Compatibility):
+            
+            Purpose: Prevent ALL browser/OS gestures from interfering with 3D viewer interactions.
+            The polyline tool requires precise single-tap control, and any system gesture can
+            disrupt the workflow or cause unintended actions.
+            
+            What We're Blocking:
+            1. Pull-to-refresh (Chrome Android) - dragging down from top reloads page
+            2. Overscroll bounce (iOS Safari) - rubber-band effect when reaching viewport edges
+            3. Double-tap zoom (mobile browsers) - interferes with single-tap polyline tool
+            4. Pinch zoom (all mobile) - users should use camera FOV controls instead
+            5. Long-press context menu (mobile) - blocks text selection popups
+            6. Text selection (desktop/mobile) - prevents accidental highlighting
+            7. System accessibility zoom (mobile) - three-finger tap magnification
+            8. Browser scrolling - page should never scroll, viewer is full-screen
+            
+            Implementation Strategy:
+            - CSS properties for static prevention (touch-action, overflow, user-select)
+            - JavaScript event listeners for dynamic blocking (touchstart, contextmenu)
+            - Viewport meta tag to disable zoom-on-tap
+        */
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            
+            /* Prevent any scrolling - viewer is full viewport */
+            overflow: hidden;
+            position: fixed; /* iOS Safari overscroll bounce prevention */
+            
+            /* Block ALL touch gestures except what we explicitly allow */
+            touch-action: none;
+            
+            /* Prevent text/element selection */
+            user-select: none;
+            -webkit-user-select: none;
+            -moz-user-select: none;
+            -ms-user-select: none;
+            
+            /* Disable iOS-specific touch behaviors */
+            -webkit-touch-callout: none; /* Disable long-press callout menu */
+            -webkit-tap-highlight-color: transparent; /* Remove tap highlight flash */
+            
+            /* Prevent pull-to-refresh on mobile Chrome */
+            overscroll-behavior: none;
+            -webkit-overscroll-behavior: none;
+        }
+        model-viewer {
+            width: 100%;
+            height: 100%;
+            touch-action: manipulation;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+            z-index: 0; /* Base layer - panorama viewer behind canvas */
+        }
+        
+        /* Hide model-viewer's built-in loading spinner */
+        model-viewer::part(default-progress-bar) {
+            display: none;
+        }
+        
+        #polyline-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            display: none;
+            pointer-events: none; /* Let clicks pass through to viewer for camera rotation */
+            cursor: default;
+            z-index: 10; /* Above model-viewer to show control points */
+            /* Block iOS magnifying glass and context menu on canvas */
+            -webkit-touch-callout: none;
+            -webkit-user-select: none;
+            user-select: none;
+            touch-action: none;
+        }
+        #polyline-canvas.dragging {
+            cursor: grabbing;
+        }
+        
+        /* When polygon is complete and interactive, ensure touch behaviors are blocked */
+        #polyline-canvas.interactive {
+            -webkit-touch-callout: none !important;
+            -webkit-user-select: none !important;
+            user-select: none !important;
+        }
+        
+        /* Replit-Inspired Splash Screen */
+        #splash-screen {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 9999;
+            opacity: 1;
+            transition: opacity 0.8s ease-out;
+            pointer-events: none;
+        }
+        
+        #splash-screen.fade-out {
+            opacity: 0;
+            pointer-events: none;
+        }
+        
+        .splash-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 40px;
+        }
+        
+        /* Circular Progress Bar */
+        .progress-container {
+            position: relative;
+            width: 160px;
+            height: 160px;
+        }
+        
+        .progress-ring {
+            transform: rotate(-90deg);
+        }
+        
+        .progress-ring-circle {
+            transition: stroke-dashoffset 0.3s ease;
+            stroke: rgba(0, 200, 255, 0.8);
+            stroke-width: 8;
+            fill: none;
+        }
+        
+        .progress-ring-bg {
+            stroke: rgba(255, 255, 255, 0.1);
+            stroke-width: 8;
+            fill: none;
+        }
+        
+        .progress-text {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-family: 'Anton', sans-serif;
+            font-size: 32px;
+            color: rgba(0, 200, 255, 0.9);
+            text-align: center;
+        }
+        
+        /* Branding Text */
+        .splash-text {
+            text-align: center;
+            color: rgba(255, 255, 255, 0.95);
+            font-family: 'Anton', sans-serif;
+            font-size: 28px;
+            letter-spacing: 1px;
+            line-height: 1.3;
+        }
+        
+        .splash-subtext {
+            color: rgba(255, 255, 255, 0.7);
+            font-family: 'Anton', sans-serif;
+            font-size: 18px;
+            margin-top: 5px;
+            letter-spacing: 0.5px;
+        }
+        
+        /* =====================================================
+           CYBERPUNK MEASUREMENT UI STYLES
+           ===================================================== */
+        
+        /* Reset Button - Back/Undo Button */
+        #reset-calibration-btn {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            width: 56px;
+            height: 56px;
+            border-radius: 50%;
+            background: rgba(255, 60, 60, 0.15);
+            border: 2px solid rgba(255, 80, 80, 0.6);
+            cursor: pointer;
+            z-index: 100;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s ease;
+            box-shadow: 0 0 16px rgba(255, 80, 80, 0.3);
+        }
+        
+        #reset-calibration-btn.showing {
+            animation: back-button-flash 0.6s ease-in-out;
+        }
+        
+        #reset-calibration-btn:hover {
+            background: rgba(255, 80, 80, 0.25);
+            border-color: rgba(255, 120, 120, 0.8);
+            box-shadow: 0 0 20px rgba(255, 100, 100, 0.5);
+            transform: scale(1.05);
+        }
+        
+        #reset-calibration-btn:active {
+            transform: scale(0.95);
+        }
+        
+        #reset-calibration-btn svg {
+            width: 28px;
+            height: 28px;
+            stroke: rgba(255, 100, 100, 0.9);
+            fill: none;
+            stroke-width: 2.5;
+            transition: stroke 0.2s ease;
+        }
+        
+        #reset-calibration-btn:hover svg {
+            stroke: rgba(255, 150, 150, 1);
+        }
+        
+        /* Flash animation for back button appearance */
+        @keyframes back-button-flash {
+            0% {
+                opacity: 0;
+                transform: scale(0.8);
+            }
+            50% {
+                opacity: 1;
+                box-shadow: 0 0 25px rgba(255, 100, 100, 0.8);
+            }
+            100% {
+                opacity: 1;
+                box-shadow: 0 0 16px rgba(255, 80, 80, 0.3);
+            }
+        }
+        
+        /* Measurement Line Container */
+        .measurement-line-container {
+            position: absolute;
+            pointer-events: none;
+            z-index: 50;
+        }
+        
+        /* Simple Measurement Input */
+        .measurement-input-container {
+            position: absolute;
+            display: flex;
+            align-items: center;
+            pointer-events: auto;
+            z-index: 60;
+            transform: translate(-50%, -50%);
+        }
+        
+        .measurement-input {
+            width: 52px;
+            height: 24px;
+            background: rgba(20, 20, 30, 0.92);
+            border: none;
+            border-radius: 4px;
+            color: white;
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            font-size: 13px;
+            font-weight: 500;
+            text-align: center;
+            padding: 0 4px;
+            outline: none;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+        }
+        
+        .measurement-input:focus {
+            background: rgba(30, 30, 45, 0.95);
+            box-shadow: 0 2px 12px rgba(0, 0, 0, 0.5);
+        }
+        
+        .measurement-input::placeholder {
+            color: rgba(255, 255, 255, 0.4);
+            font-size: 12px;
+        }
+        
+        /* Flashing Animation for Measurement Lines */
+        @keyframes cyberpunk-flash {
+            0%, 100% { 
+                opacity: 1; 
+                filter: drop-shadow(0 0 8px rgba(255, 60, 60, 0.8));
+            }
+            50% { 
+                opacity: 0.3; 
+                filter: drop-shadow(0 0 15px rgba(255, 100, 100, 1));
+            }
+        }
+        
+        @keyframes cyberpunk-glow {
+            0%, 100% { 
+                filter: drop-shadow(0 0 6px rgba(255, 60, 60, 0.6));
+            }
+            50% { 
+                filter: drop-shadow(0 0 12px rgba(255, 80, 80, 0.8));
+            }
+        }
+        
+        .measurement-line-flashing {
+            animation: cyberpunk-flash 0.15s ease-in-out 6;
+        }
+        
+        .measurement-line-stable {
+            animation: cyberpunk-glow 2s ease-in-out infinite;
+        }
+        
+        /* Measurement Canvas Layer */
+        #measurement-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            pointer-events: none;
+            z-index: 40;
+        }
+        
+        /* Building/Tile Pattern Button */
+        #generate-tiles-btn {
+            position: fixed;
+            width: 56px;
+            height: 56px;
+            border-radius: 50%;
+            background: rgba(60, 180, 60, 0.15);
+            border: 2px solid rgba(80, 200, 80, 0.6);
+            cursor: pointer;
+            z-index: 100;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s ease;
+            box-shadow: 0 0 16px rgba(80, 200, 80, 0.3);
+        }
+        
+        #generate-tiles-btn.showing {
+            animation: tile-button-flash 0.6s ease-in-out;
+        }
+        
+        #generate-tiles-btn:hover {
+            background: rgba(80, 200, 80, 0.25);
+            border-color: rgba(120, 220, 120, 0.8);
+            box-shadow: 0 0 20px rgba(100, 220, 100, 0.5);
+            transform: scale(1.05);
+        }
+        
+        #generate-tiles-btn:active {
+            transform: scale(0.95);
+        }
+        
+        #generate-tiles-btn svg {
+            width: 28px;
+            height: 28px;
+            stroke: rgba(100, 220, 100, 0.9);
+            fill: none;
+            stroke-width: 2;
+            transition: stroke 0.2s ease;
+        }
+        
+        #generate-tiles-btn:hover svg {
+            stroke: rgba(150, 255, 150, 1);
+        }
+        
+        /* Flash animation for tile button appearance */
+        @keyframes tile-button-flash {
+            0% {
+                opacity: 0;
+                transform: scale(0.8);
+            }
+            50% {
+                opacity: 1;
+                box-shadow: 0 0 25px rgba(100, 220, 100, 0.8);
+            }
+            100% {
+                opacity: 1;
+                box-shadow: 0 0 16px rgba(80, 200, 80, 0.3);
+            }
+        }
+    </style>
+</head>
+<body>
+    <!-- Loading Splash Screen with Progress Bar -->
+    <div id="splash-screen">
+        <div class="splash-container">
+            <div class="progress-container">
+                <svg class="progress-ring" width="160" height="160">
+                    <circle class="progress-ring-bg" cx="80" cy="80" r="70"></circle>
+                    <circle id="progress-ring-circle" class="progress-ring-circle" cx="80" cy="80" r="70"></circle>
+                </svg>
+                <div id="progress-text" class="progress-text">0%</div>
+            </div>
+            <div>
+                <div class="splash-text">TYLER WALLUS CREATIONS</div>
+                <div class="splash-subtext">Pacific Northwest Outdoor Surfaces</div>
+            </div>
+        </div>
+    </div>
+    <model-viewer
+        id="panorama-viewer"
+        src="/glb_viewer/static_photosphere"
+        alt="360° Panorama"
+        camera-controls
+        disable-pan
+        min-field-of-view="10deg"
+        max-field-of-view="45deg"
+        min-camera-orbit="0deg 10deg 0.5m"
+        max-camera-orbit="360deg 170deg 0.5m"
+        camera-orbit="180deg 57deg 0.5m"
+        interaction-prompt="none"
+        loading="eager">
+    </model-viewer>
+    
+    <canvas id="polyline-canvas"></canvas>
+    <canvas id="measurement-canvas"></canvas>
+    
+    <!-- Reset Calibration Button (watermark style) -->
+    <button id="reset-calibration-btn" title="Reset measurements">
+        <svg viewBox="0 0 24 24">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M3 3v5h5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+    </button>
+    
+    <!-- Generate Tiles Button (building grid icon) -->
+    <button id="generate-tiles-btn" title="Generate tile pattern">
+        <svg viewBox="0 0 24 24">
+            <!-- 2x2 grid representing tiles -->
+            <rect x="3" y="3" width="8" height="8" rx="1" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="13" y="3" width="8" height="8" rx="1" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="3" y="13" width="8" height="8" rx="1" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="13" y="13" width="8" height="8" rx="1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+    </button>
+    
+    <!-- Measurement Input Containers (created dynamically) -->
+    <div id="measurement-inputs"></div>
+    
+
+    <script>
+        const viewer = document.getElementById('panorama-viewer');
+        const canvas = document.getElementById('polyline-canvas');
+        const ctx = canvas.getContext('2d');
+        const splashScreen = document.getElementById('splash-screen');
+        
+        // Circular Progress Bar Setup
+        const progressRingCircle = document.getElementById('progress-ring-circle');
+        const progressText = document.getElementById('progress-text');
+        const radius = 70;
+        const circumference = 2 * Math.PI * radius;
+        
+        // Initialize progress circle (full circle = 0% progress)
+        progressRingCircle.style.strokeDasharray = `${circumference} ${circumference}`;
+        progressRingCircle.style.strokeDashoffset = circumference;
+        
+        // Update progress bar (0-100)
+        function updateProgress(percent) {
+            const offset = circumference - (percent / 100) * circumference;
+            progressRingCircle.style.strokeDashoffset = offset;
+            progressText.textContent = Math.round(percent) + '%';
+        }
+        
+        // Track GLB loading progress via model-viewer's progress event
+        viewer.addEventListener('progress', (event) => {
+            const percent = (event.detail.totalProgress * 100);
+            updateProgress(percent);
+            console.log(`GLB loading: ${Math.round(percent)}%`);
+        });
+        
+        // Function to fade out splash screen
+        function hideSplashScreen() {
+            splashScreen.classList.add('fade-out');
+        }
+        
+        /*
+            POLYLINE TOOL STATE MANAGEMENT:
+            
+            State Variables:
+            - polylineActive: Whether the polyline tool is currently active
+            - vertices: Array of control points, each with {x, y, worldPos}
+            - isClosed: Whether the polygon has been closed (tap near first vertex)
+            - draggedVertex: Index of vertex being dragged (null if not dragging)
+            - isDragging: Whether a drag operation is in progress
+            - closeProximity: Distance threshold (50px) for auto-closing polygon
+            - Vertices can always be dragged - measurements update in real-time
+            - backPressCount: Tracks back button presses (0=measuring, 1=editing vertices, 2=erase all)
+        */
+        let polylineActive = false;
+        let vertices = [];
+        let isClosed = false;
+        const closeProximity = 50; // pixels - tap within this distance of first vertex to close
+        let draggedVertex = null;
+        let isDragging = false;
+        let backPressCount = 0;
+        let flashingVertices = false; // When true, vertices flash red
+        let flashCount = 0; // Current flash iteration
+        
+        // Tile Pattern State (Virtual Grid Approach)
+        // No tilePattern[] array needed - tiles are calculated fresh each frame
+        let tilePatternVisible = false;
+        let tileOffsetX = 0; // Offset for dragging pattern
+        let tileOffsetY = 0;
+        let tileRotation = 0; // Rotation angle in radians
+        let tileSizePixels = 0; // Calculated from currentScale
+        let tileStepPixels = 0; // tileSizePixels + spacing
+        let alignmentEdgeIndex = null; // Edge the tiles are aligned to
+        let isDraggingTiles = false;
+        let isRotatingTiles = false;
+        let tileDragStartX = 0;
+        let tileDragStartY = 0;
+        let tileRotationStartAngle = 0;
+        let tileLongPressTimer = null;
+        let tileButtonShowTimer = null; // Timer for delayed build button appearance
+        let tileSnappedToEdge = null; // Index of edge the tiles are snapped to (null if not snapped)
+        const TILE_SNAP_THRESHOLD = 5 * (Math.PI / 180); // 5 degrees in radians
+        const TILE_SIZE_INCHES = 24;
+        const TILE_SPACING_INCHES = 3/16; // 3/16 inch gap
+        
+        // Generate tiles button reference
+        const generateTilesBtn = document.getElementById('generate-tiles-btn');
+        
+        // Three.js scene access
+        let sphereVertices = null;
+        let raycaster = null;
+        let threeCamera = null;
+        let threeScene = null;
+        let threeJSReady = false; // Flag to prevent interactions before scene loads
+        
+        /*
+            DYNAMIC GESTURE BLOCKING (JavaScript Event Listeners):
+            
+            CSS alone can't block everything - some browser behaviors require
+            JavaScript event prevention. We add listeners at the document level
+            to ensure no gesture can slip through.
+            
+            What We're Blocking Here:
+            1. Right-click context menu (desktop) - preventDefault on contextmenu event
+            2. Keyboard scroll triggers (spacebar, arrows) - preventDefault on keydown
+            3. Mouse wheel zoom attempts - preventDefault on wheel event
+            4. Drag-to-select - preventDefault on dragstart/selectstart
+            5. iOS pull-to-refresh - preventDefault on touchstart when at scroll top
+        */
+        
+        // Block right-click context menu on the entire viewer
+        document.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            return false;
+        }, { passive: false });
+        
+        // Block keyboard events that trigger scrolling
+        document.addEventListener('keydown', (e) => {
+            // Block spacebar, arrow keys, page up/down
+            if ([32, 37, 38, 39, 40, 33, 34].includes(e.keyCode)) {
+                e.preventDefault();
+                return false;
+            }
+        }, { passive: false });
+        
+        // Block mouse wheel zoom attempts (Ctrl+wheel or just wheel)
+        document.addEventListener('wheel', (e) => {
+            if (e.ctrlKey) {
+                e.preventDefault();
+                return false;
+            }
+        }, { passive: false });
+        
+        // Block drag-and-drop / text selection
+        document.addEventListener('dragstart', (e) => {
+            e.preventDefault();
+            return false;
+        });
+        
+        document.addEventListener('selectstart', (e) => {
+            e.preventDefault();
+            return false;
+        });
+        
+        // iOS-specific gesture blocking for magnifying glass and context menus
+        // gesturestart/gesturechange are iOS Safari-specific events
+        viewer.addEventListener('gesturestart', (e) => {
+            e.preventDefault();
+            return false;
+        }, { passive: false });
+        
+        viewer.addEventListener('gesturechange', (e) => {
+            e.preventDefault();
+            return false;
+        }, { passive: false });
+        
+        viewer.addEventListener('gestureend', (e) => {
+            e.preventDefault();
+            return false;
+        }, { passive: false });
+        
+        // Block context menu specifically on viewer (iOS long-press menu)
+        viewer.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            return false;
+        }, { passive: false });
+        
+        // Block selection on viewer
+        viewer.addEventListener('selectstart', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            return false;
+        }, { passive: false });
+        
+        // Prevent pull-to-refresh on touchstart (iOS/Chrome)
+        let touchStartY = 0;
+        document.addEventListener('touchstart', (e) => {
+            touchStartY = e.touches[0].clientY;
+        }, { passive: true });
+        
+        document.addEventListener('touchmove', (e) => {
+            const touchY = e.touches[0].clientY;
+            const touchDelta = touchY - touchStartY;
+            
+            // If user is at top of page and dragging down, prevent pull-to-refresh
+            if (touchDelta > 0 && window.scrollY === 0) {
+                e.preventDefault();
+            }
+        }, { passive: false });
+        
+        viewer.src = '/glb_viewer/static_photosphere';
+        
+        // Setup canvas
+        function setupCanvas() {
+            canvas.width = viewer.clientWidth;
+            canvas.height = viewer.clientHeight;
+        }
+        setupCanvas();
+        window.addEventListener('resize', setupCanvas);
+        
+        /*
+            DOUBLE-TAP INTERACTION (Polyline Tool):
+            
+            User Workflow:
+            1. Single tap/drag: Rotate camera (handled by model-viewer)
+            2. Double-tap: Activates polyline tool and places first control point
+            3. Double-tap again: Add control points to build the polyline
+            4. Double-tap near first vertex (when 3+ vertices exist): Auto-closes polygon
+            5. After closing: Drag any vertex to reposition it on the sphere
+            
+            Why Double-Tap:
+            - Allows camera rotation with single taps without adding control points
+            - Prevents accidental vertex placement during camera navigation
+            - Intentional gesture - user must deliberately double-tap to add points
+            - Works on both desktop and mobile
+            
+            Implementation:
+            - Track last tap time and position
+            - If two taps occur within 300ms at same location, it's a double-tap
+            - Otherwise single taps pass through to model-viewer for camera control
+        */
+        
+        let lastTapTime = 0;
+        let lastTapX = 0;
+        let lastTapY = 0;
+        const doubleTapDelay = 500; // milliseconds - increased for easier double-tap
+        const doubleTapRadius = 50; // pixels - increased tolerance for finger movement
+        
+        // Desktop double-click handler
+        viewer.addEventListener('dblclick', (e) => {
+            console.log('🖱️ Desktop double-click detected at', e.clientX, e.clientY);
+            console.log('Event details:', {
+                type: e.type,
+                target: e.target.tagName,
+                timeStamp: e.timeStamp,
+                isTrusted: e.isTrusted
+            });
+            e.preventDefault();
+            handleTap(e.clientX, e.clientY);
+        }, { passive: false });
+        
+        // Mobile double-tap detection
+        viewer.addEventListener('touchend', (e) => {
+            // Ignore touchend if we were dragging a vertex
+            if (isDragging) {
+                return;
+            }
+            
+            if (e.touches.length === 0 && e.changedTouches.length > 0) {
+                const touch = e.changedTouches[0];
+                const now = Date.now();
+                const timeDiff = now - lastTapTime;
+                const dx = touch.clientX - lastTapX;
+                const dy = touch.clientY - lastTapY;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+                
+                if (timeDiff < doubleTapDelay && timeDiff > 0 && distance < doubleTapRadius) {
+                    // Double-tap detected
+                    console.log('📱 Mobile double-tap detected at', touch.clientX, touch.clientY, 'timeDiff:', timeDiff + 'ms', 'distance:', distance + 'px');
+                    console.log('Event details:', {
+                        type: e.type,
+                        touches: e.touches.length,
+                        changedTouches: e.changedTouches.length,
+                        isTrusted: e.isTrusted
+                    });
+                    e.preventDefault();
+                    e.stopPropagation();
+                    
+                    // Clear tap tracking BEFORE calling handleTap to prevent cascade
+                    lastTapTime = 0;
+                    lastTapX = 0;
+                    lastTapY = 0;
+                    
+                    handleTap(touch.clientX, touch.clientY);
+                } else if (lastTapTime === 0 || timeDiff >= doubleTapDelay) {
+                    // First tap OR too much time passed - save position and time
+                    console.log('👆 Single tap at', touch.clientX, touch.clientY, '(waiting for second tap)');
+                    lastTapTime = now;
+                    lastTapX = touch.clientX;
+                    lastTapY = touch.clientY;
+                    // Single tap passes through to model-viewer for camera rotation
+                }
+            }
+        }, { passive: false });
+        
+        /*
+            VERTEX DRAG HANDLING:
+            
+            After the polygon is closed (isClosed = true), users can grab and drag
+            any control point to reposition it on the sphere.
+            
+            How it works:
+            1. On pointerdown/touchstart: Check if touch is near a vertex (within 20px)
+            2. If near a vertex and polygon is closed: Start dragging that vertex
+            3. On pointermove/touchmove: Update vertex screen position in real-time
+            4. On pointerup/touchend: Calculate new 3D position and finalize
+            
+            The drag is handled at the viewer level (not canvas) because the canvas
+            has pointer-events: none for camera rotation to work properly.
+        */
+        
+        const vertexGrabRadius = 25; // pixels - how close you need to touch to grab a vertex
+        
+        function findVertexAtPosition(screenX, screenY) {
+            if (!polylineActive || vertices.length === 0) return -1;
+            
+            const rect = canvas.getBoundingClientRect();
+            const x = screenX - rect.left;
+            const y = screenY - rect.top;
+            
+            for (let i = 0; i < vertices.length; i++) {
+                const v = vertices[i];
+                const dx = x - v.x;
+                const dy = y - v.y;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+                if (distance <= vertexGrabRadius) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        
+        // Pointer down - check if starting a vertex drag (simple drag only, no long press)
+        viewer.addEventListener('pointerdown', (e) => {
+            if (!isClosed || !polylineActive) return;
+            
+            const vertexIndex = findVertexAtPosition(e.clientX, e.clientY);
+            if (vertexIndex >= 0) {
+                console.log('🖐️ Starting drag on vertex', vertexIndex);
+                
+                isDragging = true;
+                draggedVertex = vertexIndex;
+                
+                // Prevent model-viewer from receiving this event while dragging vertex
+                e.preventDefault();
+                e.stopPropagation();
+                
+                // Add grabbing cursor
+                canvas.classList.add('dragging');
+                
+                // Capture pointer to track movement even outside viewer
+                viewer.setPointerCapture(e.pointerId);
+            }
+        }, { passive: false, capture: true });
+        
+        // Pointer move - update vertex position during drag
+        viewer.addEventListener('pointermove', (e) => {
+            if (!isDragging || draggedVertex === null) return;
+            
+            const rect = canvas.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+            
+            // Update vertex screen position
+            vertices[draggedVertex].x = x;
+            vertices[draggedVertex].y = y;
+            
+            // Redraw immediately
+            draw();
+            
+            // Update edge measurements in real-time if we have calibration
+            if (currentScale !== null && edgeData !== null) {
+                updateEdgeMeasurementsFromGeometry();
+            }
+            
+            e.preventDefault();
+            e.stopPropagation();
+        }, { passive: false });
+        
+        // Pointer up - finalize vertex drag
+        viewer.addEventListener('pointerup', (e) => {
+            if (!isDragging || draggedVertex === null) return;
+            
+            console.log('✋ Ending drag on vertex', draggedVertex);
+            
+            // Calculate new 3D position for the dragged vertex
+            updateCameraFromOrbit();
+            const worldPos = screenToWorld3D(e.clientX, e.clientY);
+            if (worldPos) {
+                vertices[draggedVertex].worldPos = worldPos;
+                console.log('✓ Updated vertex', draggedVertex, 'to new 3D position:', worldPos);
+                
+                // Snap to nearest geometry vertex
+                if (sphereVertices && sphereVertices.length > 0) {
+                    const snapped = findNearestVertex(worldPos);
+                    if (snapped) {
+                        vertices[draggedVertex].worldPos = snapped;
+                        vertices[draggedVertex].snapped = true;
+                        console.log('✓ Snapped vertex', draggedVertex, 'to geometry:', snapped);
+                    }
+                }
+            }
+            
+            // Reset drag state
+            isDragging = false;
+            draggedVertex = null;
+            canvas.classList.remove('dragging');
+            
+            // Release pointer capture
+            try { viewer.releasePointerCapture(e.pointerId); } catch(err) {}
+            
+            // Redraw with final position
+            draw();
+            scheduleRender();
+            
+            // Update edge measurements if we have calibration
+            if (currentScale !== null && edgeData !== null) {
+                updateEdgeMeasurementsFromGeometry();
+            }
+        }, { passive: false });
+        
+        // Handle pointer cancel (iOS may emit this when gesture is stolen)
+        viewer.addEventListener('pointercancel', (e) => {
+            console.log('⚠️ Pointer cancelled');
+            isDragging = false;
+            draggedVertex = null;
+            canvas.classList.remove('dragging');
+            draw();
+        }, { passive: false });
+        
+        // Touch handlers for mobile (vertex dragging and tile gestures)
+        viewer.addEventListener('touchstart', (e) => {
+            // Handle two-finger tile rotation
+            if (tilePatternVisible && e.touches.length === 2 && !isDragging) {
+                // Cancel any pending long press
+                if (tileLongPressTimer) {
+                    clearTimeout(tileLongPressTimer);
+                    tileLongPressTimer = null;
+                }
+                
+                const touch1 = e.touches[0];
+                const touch2 = e.touches[1];
+                
+                // Calculate initial angle between fingers
+                twoFingerStartAngle = Math.atan2(
+                    touch2.clientY - touch1.clientY,
+                    touch2.clientX - touch1.clientX
+                );
+                twoFingerStartRotation = tileRotation;
+                isRotatingTiles = true;
+                
+                console.log('🔲 Two-finger gesture started - rotation mode');
+                e.preventDefault();
+                return;
+            }
+            
+            // Single touch handling
+            if (e.touches.length !== 1) return;
+            
+            const touch = e.touches[0];
+            const rect = canvas.getBoundingClientRect();
+            const x = touch.clientX - rect.left;
+            const y = touch.clientY - rect.top;
+            
+            // Check for tile long-press first (if tiles visible and not on a vertex)
+            if (tilePatternVisible && isTouchOnTile(x, y)) {
+                const vertexIndex = findVertexAtPosition(touch.clientX, touch.clientY);
+                if (vertexIndex < 0) {
+                    // Not on a vertex, start long-press timer for tile drag
+                    tileDragStartX = x;
+                    tileDragStartY = y;
+                    
+                    tileLongPressTimer = setTimeout(() => {
+                        if (!isDragging && !isRotatingTiles) {
+                            console.log('🔲 Long-press detected - starting tile drag');
+                            isDraggingTiles = true;
+                        }
+                    }, 500); // 500ms long press
+                    return;
+                }
+            }
+            
+            // Vertex drag handling
+            if (!isClosed || !polylineActive) return;
+            
+            const vertexIndex = findVertexAtPosition(touch.clientX, touch.clientY);
+            if (vertexIndex >= 0) {
+                console.log('🖐️ Starting touch drag on vertex', vertexIndex);
+                
+                isDragging = true;
+                draggedVertex = vertexIndex;
+                
+                // Prevent default to stop camera rotation while dragging vertex
+                e.preventDefault();
+                e.stopPropagation();
+                
+                canvas.classList.add('dragging');
+            }
+        }, { passive: false, capture: true });
+        
+        viewer.addEventListener('touchmove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            
+            // Handle tile rotation (two-finger)
+            if (isRotatingTiles && e.touches.length === 2) {
+                const touch1 = e.touches[0];
+                const touch2 = e.touches[1];
+                
+                const currentAngle = Math.atan2(
+                    touch2.clientY - touch1.clientY,
+                    touch2.clientX - touch1.clientX
+                );
+                
+                const angleDelta = currentAngle - twoFingerStartAngle;
+                let newRotation = twoFingerStartRotation + angleDelta;
+                
+                // Snap to polygon edge angles if close enough
+                const snapResult = snapToEdgeAngle(newRotation);
+                tileRotation = snapResult.angle;
+                tileSnappedToEdge = snapResult.snapped ? snapResult.edgeIndex : null;
+                
+                // Virtual grid - no gap filling needed, tiles recalculated each draw()
+                draw();
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
+            
+            // Handle tile dragging (long-press initiated)
+            if (isDraggingTiles && e.touches.length === 1) {
+                const touch = e.touches[0];
+                const x = touch.clientX - rect.left;
+                const y = touch.clientY - rect.top;
+                
+                const dx = x - tileDragStartX;
+                const dy = y - tileDragStartY;
+                tileOffsetX += dx;
+                tileOffsetY += dy;
+                tileDragStartX = x;
+                tileDragStartY = y;
+                
+                draw();
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
+            
+            // Cancel long press timer if finger moved too much
+            if (tileLongPressTimer && e.touches.length === 1) {
+                const touch = e.touches[0];
+                const x = touch.clientX - rect.left;
+                const y = touch.clientY - rect.top;
+                
+                const dist = Math.sqrt(
+                    Math.pow(x - tileDragStartX, 2) + 
+                    Math.pow(y - tileDragStartY, 2)
+                );
+                
+                if (dist > 15) {
+                    clearTimeout(tileLongPressTimer);
+                    tileLongPressTimer = null;
+                }
+            }
+            
+            // Handle vertex dragging
+            if (!isDragging || draggedVertex === null || e.touches.length !== 1) return;
+            
+            const touch = e.touches[0];
+            const x = touch.clientX - rect.left;
+            const y = touch.clientY - rect.top;
+            
+            vertices[draggedVertex].x = x;
+            vertices[draggedVertex].y = y;
+            
+            draw();
+            
+            // Update edge measurements in real-time if we have calibration
+            if (currentScale !== null && edgeData !== null) {
+                updateEdgeMeasurementsFromGeometry();
+            }
+            
+            e.preventDefault();
+            e.stopPropagation();
+        }, { passive: false });
+        
+        viewer.addEventListener('touchend', (e) => {
+            // Clear long press timer
+            if (tileLongPressTimer) {
+                clearTimeout(tileLongPressTimer);
+                tileLongPressTimer = null;
+            }
+            
+            // End tile drag
+            if (isDraggingTiles) {
+                console.log('✓ Tile drag ended');
+                isDraggingTiles = false;
+                return;
+            }
+            
+            // End tile rotation
+            if (isRotatingTiles && e.touches.length < 2) {
+                console.log('✓ Tile rotation ended');
+                isRotatingTiles = false;
+                return;
+            }
+            
+            // Vertex drag handling
+            if (!isDragging || draggedVertex === null) return;
+            
+            console.log('✋ Ending touch drag on vertex', draggedVertex);
+            
+            // Use the last known position (from touchmove)
+            const rect = canvas.getBoundingClientRect();
+            const screenX = vertices[draggedVertex].x + rect.left;
+            const screenY = vertices[draggedVertex].y + rect.top;
+            
+            updateCameraFromOrbit();
+            const worldPos = screenToWorld3D(screenX, screenY);
+            if (worldPos) {
+                vertices[draggedVertex].worldPos = worldPos;
+                console.log('✓ Updated vertex', draggedVertex, 'to new 3D position:', worldPos);
+                
+                if (sphereVertices && sphereVertices.length > 0) {
+                    const snapped = findNearestVertex(worldPos);
+                    if (snapped) {
+                        vertices[draggedVertex].worldPos = snapped;
+                        vertices[draggedVertex].snapped = true;
+                        console.log('✓ Snapped vertex', draggedVertex, 'to geometry:', snapped);
+                    }
+                }
+            }
+            
+            // Reset drag state
+            isDragging = false;
+            draggedVertex = null;
+            canvas.classList.remove('dragging');
+            
+            draw();
+            scheduleRender();
+            
+            // Update edge measurements if we have calibration
+            if (currentScale !== null && edgeData !== null) {
+                updateEdgeMeasurementsFromGeometry();
+            }
+            
+            e.preventDefault();
+            e.stopPropagation();
+        }, { passive: false, capture: true });
+        
+        // Handle touch cancel (iOS may emit this when gesture is stolen)
+        viewer.addEventListener('touchcancel', (e) => {
+            console.log('⚠️ Touch cancelled');
+            isDragging = false;
+            draggedVertex = null;
+            canvas.classList.remove('dragging');
+            // Also reset tile drag state
+            if (tileLongPressTimer) {
+                clearTimeout(tileLongPressTimer);
+                tileLongPressTimer = null;
+            }
+            isDraggingTiles = false;
+            isRotatingTiles = false;
+            draw();
+        }, { passive: false });
+        
+        // Tile Pattern Gesture Helper
+        let twoFingerStartAngle = 0;
+        let twoFingerStartRotation = 0;
+        
+        function isTouchOnTile(x, y) {
+            // With virtual grid, just check if touch is inside polygon
+            // (tiles cover entire polygon, so any touch inside = touch on tile)
+            if (!tilePatternVisible || tileSizePixels <= 0) return false;
+            return pointInPolygon(x, y);
+        }
+        
+        function handleTap(screenX, screenY) {
+            console.log('📍 handleTap called, polylineActive:', polylineActive, 'vertices:', vertices.length);
+            console.log('threeJSReady:', threeJSReady, 'raycaster:', !!raycaster, 'sphereVertices:', !!sphereVertices);
+            
+            // Force camera sync before any raycasting to ensure accurate positioning
+            updateCameraFromOrbit();
+            
+            if (!polylineActive) {
+                startPolyline(screenX, screenY);
+            } else {
+                // Add vertex to active polyline
+                const rect = canvas.getBoundingClientRect();
+                const x = screenX - rect.left;
+                const y = screenY - rect.top;
+                
+                console.log('Adding vertex at screen pos:', x, y);
+                
+                // Don't add vertex on UI buttons area
+                if (x > canvas.width - 150 && y < 150) {
+                    console.log('⚠️ Tap in UI area, ignoring');
+                    return;
+                }
+                
+                if (!isClosed && isNearFirstVertex(x, y)) {
+                    // Close the polygon
+                    console.log('✓ Closing polygon (tapped near first vertex)');
+                    isClosed = true;
+                    draw();
+                    setTimeout(() => finishPolyline(), 500);
+                } else if (!isClosed) {
+                    // Add vertex (only if not already closed)
+                    console.log('Adding additional vertex...');
+                    const worldPos = screenToWorld3D(screenX, screenY);
+                    if (worldPos) {
+                        vertices.push({ x, y, worldPos });
+                        console.log('✓ Added vertex #' + (vertices.length - 1), 'at', worldPos);
+                        updateUI();
+                        draw();
+                        scheduleRender();
+                    } else {
+                        console.error('❌ Failed to get 3D position for vertex');
+                    }
+                } else {
+                    console.log('⚠️ Polygon already closed, ignoring tap');
+                }
+            }
+        }
+        
+        function startPolyline(screenX, screenY) {
+            console.log('🎯 Starting polyline tool at screen coordinates:', screenX, screenY);
+            console.log('Call stack:', new Error().stack);
+            console.log('Readiness check: threeJSReady =', threeJSReady, ', raycaster =', !!raycaster);
+            
+            polylineActive = true;
+            vertices = [];
+            isClosed = false;
+            
+            // Ensure canvas is properly sized before activating
+            setupCanvas();
+            
+            canvas.style.display = 'block';
+            
+            console.log('Canvas display:', canvas.style.display);
+            console.log('Canvas z-index:', window.getComputedStyle(canvas).zIndex);
+            console.log('Canvas dimensions:', canvas.width, 'x', canvas.height);
+            console.log('Setting polylineActive to TRUE');
+            
+            // Add first vertex - get 3D position on sphere
+            const worldPos = screenToWorld3D(screenX, screenY);
+            if (worldPos) {
+                const rect = canvas.getBoundingClientRect();
+                const x = screenX - rect.left;
+                const y = screenY - rect.top;
+                vertices.push({ x, y, worldPos });
+                console.log('✓ Added first vertex at canvas coords:', x, y, 'world:', worldPos);
+                console.log('Vertex array length:', vertices.length);
+                console.log('polylineActive is now:', polylineActive);
+                updateUI();
+                draw();
+                scheduleRender();
+                
+                // Show back button with flash animation immediately after first vertex
+                showBackButton();
+                
+                console.log('✓ Polyline tool active, canvas visible, first vertex drawn');
+            } else {
+                console.error('❌ Failed to get 3D position for first vertex');
+            }
+        }
+        
+        function isNearFirstVertex(x, y) {
+            if (vertices.length < 3) return false; // Need at least 3 vertices to close
+            const first = vertices[0];
+            const dx = x - first.x;
+            const dy = y - first.y;
+            const distance = Math.sqrt(dx * dx + dy * dy);
+            return distance <= closeProximity;
+        }
+        
+        
+        /*
+            CANVAS EVENT HANDLING (Updated Architecture):
+            
+            The canvas now has `pointer-events: none` and is purely visual.
+            ALL user interactions (double-taps, drags) go through the viewer element.
+            The canvas only displays control points and polylines - it does NOT handle events.
+            
+            This prevents phantom events and ensures camera rotation always works.
+        */
+        
+        // REMOVED: All canvas event listeners (mousedown, mousemove, mouseup, touchstart, touchmove, touchend)
+        // The canvas is now non-interactive (pointer-events: none) - ALL events pass through to the viewer
+        // This prevents phantom double-taps and ensures camera rotation always works
+        
+        function updateUI() {
+            // UI panel removed - function kept as no-op to prevent errors
+        }
+        
+        // Optimized render: only update on camera change or vertex modification
+        let cameraUpdateTimeout = null;
+        function scheduleRender() {
+            if (cameraUpdateTimeout) clearTimeout(cameraUpdateTimeout);
+            cameraUpdateTimeout = setTimeout(() => {
+                if (polylineActive && vertices.length > 0 && threeCamera && !isDragging) {
+                    updateCameraFromOrbit();
+                    vertices.forEach(v => {
+                        if (v.worldPos && v.worldPos.x !== undefined) {
+                            const screenPos = worldToScreen(v.worldPos);
+                            if (screenPos) {
+                                v.x = screenPos.x;
+                                v.y = screenPos.y;
+                            }
+                        }
+                    });
+                    draw();
+                    
+                    // Update edge data and input positions from new vertex positions
+                    if (edgeData && edgeData.length > 0) {
+                        for (let i = 0; i < edgeData.length; i++) {
+                            const v1 = vertices[i];
+                            const v2 = vertices[(i + 1) % vertices.length];
+                            edgeData[i].start = [v1.x, v1.y];
+                            edgeData[i].end = [v2.x, v2.y];
+                            edgeData[i].midpoint = [(v1.x + v2.x) / 2, (v1.y + v2.y) / 2];
+                        }
+                        updateAllEdgeInputPositions();
+                    }
+                }
+            }, 16); // ~60fps max, but only when needed
+        }
+        
+        function updateAllEdgeInputPositions() {
+            // Update positions of all edge inputs based on current screen coordinates
+            for (let i = 0; i < edgeData.length; i++) {
+                const container = document.getElementById(`edge-container-${i}`);
+                if (container && edgeData[i]) {
+                    const edge = edgeData[i];
+                    container.style.left = `${edge.midpoint[0]}px`;
+                    container.style.top = `${edge.midpoint[1]}px`;
+                    
+                    // Recalculate angle
+                    const dx = edge.end[0] - edge.start[0];
+                    const dy = edge.end[1] - edge.start[1];
+                    let angle = Math.atan2(dy, dx) * (180 / Math.PI);
+                    if (angle > 90) angle -= 180;
+                    if (angle < -90) angle += 180;
+                    container.style.transform = `translate(-50%, -50%) rotate(${angle}deg)`;
+                }
+            }
+        }
+        
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            if (vertices.length === 0) return;
+            
+            console.log(`🎨 Drawing ${vertices.length} vertices, closed: ${isClosed}`);
+            
+            // Draw edges
+            if (vertices.length > 1) {
+                ctx.strokeStyle = isClosed ? 'rgba(100, 255, 100, 0.8)' : 'rgba(100, 200, 255, 0.8)';
+                ctx.lineWidth = 2;
+                ctx.lineJoin = 'round';
+                ctx.lineCap = 'round';
+                
+                ctx.beginPath();
+                ctx.moveTo(vertices[0].x, vertices[0].y);
+                for (let i = 1; i < vertices.length; i++) {
+                    ctx.lineTo(vertices[i].x, vertices[i].y);
+                }
+                
+                // Close the polygon if closed
+                if (isClosed) {
+                    ctx.lineTo(vertices[0].x, vertices[0].y);
+                    ctx.closePath();
+                    // Fill with semi-transparent color
+                    ctx.fillStyle = 'rgba(100, 255, 100, 0.15)';
+                    ctx.fill();
+                }
+                
+                ctx.stroke();
+            }
+            
+            // Draw tile pattern using VIRTUAL GRID (clipped to polygon)
+            // Tiles are calculated fresh each frame - no stored positions
+            if (tilePatternVisible && tileSizePixels > 0 && isClosed) {
+                ctx.save();
+                
+                // Create clipping path from polygon - this handles automatic tile clipping at edges
+                ctx.beginPath();
+                ctx.moveTo(vertices[0].x, vertices[0].y);
+                for (let i = 1; i < vertices.length; i++) {
+                    ctx.lineTo(vertices[i].x, vertices[i].y);
+                }
+                ctx.closePath();
+                ctx.clip();
+                
+                // Calculate polygon centroid (pivot point for entire tile field)
+                const centroid = getPolygonCenter();
+                
+                // Calculate grid extent needed based on polygon bounds
+                const bounds = getPolygonBounds();
+                const maxDim = Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) * 1.5;
+                const numTiles = Math.ceil(maxDim / tileStepPixels) + 2;
+                
+                // Rotation math
+                const cos = Math.cos(tileRotation);
+                const sin = Math.sin(tileRotation);
+                const halfSize = tileSizePixels / 2;
+                
+                ctx.fillStyle = 'rgba(100, 255, 100, 0.45)';
+                ctx.strokeStyle = 'rgba(80, 200, 80, 0.7)';
+                ctx.lineWidth = 1;
+                
+                // Draw virtual infinite grid - positions calculated fresh each frame
+                for (let row = -numTiles; row <= numTiles; row++) {
+                    for (let col = -numTiles; col <= numTiles; col++) {
+                        // Local grid position (before rotation)
+                        const localX = col * tileStepPixels;
+                        const localY = row * tileStepPixels;
+                        
+                        // Rotate around origin, then translate to centroid + offset
+                        // ENTIRE FIELD rotates as one unit around centroid
+                        const worldX = centroid.x + tileOffsetX + (localX * cos - localY * sin);
+                        const worldY = centroid.y + tileOffsetY + (localX * sin + localY * cos);
+                        
+                        // Tile corners (relative to tile center)
+                        const corners = [
+                            { x: -halfSize, y: -halfSize },
+                            { x: halfSize, y: -halfSize },
+                            { x: halfSize, y: halfSize },
+                            { x: -halfSize, y: halfSize }
+                        ];
+                        
+                        // Draw tile - canvas clip() automatically cuts off at polygon edges
+                        ctx.beginPath();
+                        for (let i = 0; i < corners.length; i++) {
+                            // Rotate corner around tile center (same rotation as grid)
+                            const rx = corners[i].x * cos - corners[i].y * sin;
+                            const ry = corners[i].x * sin + corners[i].y * cos;
+                            
+                            if (i === 0) {
+                                ctx.moveTo(worldX + rx, worldY + ry);
+                            } else {
+                                ctx.lineTo(worldX + rx, worldY + ry);
+                            }
+                        }
+                        ctx.closePath();
+                        ctx.fill();
+                        ctx.stroke();
+                    }
+                }
+                
+                ctx.restore();
+                
+                // Visual feedback when snapped to an edge
+                if (tileSnappedToEdge !== null && vertices.length > tileSnappedToEdge) {
+                    const v1 = vertices[tileSnappedToEdge];
+                    const v2 = vertices[(tileSnappedToEdge + 1) % vertices.length];
+                    
+                    // Draw a glowing highlight on the snapped edge
+                    ctx.save();
+                    ctx.strokeStyle = 'rgba(255, 200, 100, 0.9)';
+                    ctx.lineWidth = 4;
+                    ctx.shadowColor = 'rgba(255, 200, 100, 0.8)';
+                    ctx.shadowBlur = 10;
+                    ctx.beginPath();
+                    ctx.moveTo(v1.x, v1.y);
+                    ctx.lineTo(v2.x, v2.y);
+                    ctx.stroke();
+                    ctx.restore();
+                }
+            }
+            
+            // Draw vertices
+            vertices.forEach((v, idx) => {
+                console.log(`Drawing vertex ${idx} at (${v.x}, ${v.y})`);
+                
+                // Determine vertex color based on state
+                let vertexColor;
+                if (flashingVertices && flashCount % 2 === 0) {
+                    // Flashing red (on flash frames)
+                    vertexColor = 'rgba(255, 60, 60, 0.95)';
+                } else if (isClosed) {
+                    // Normal closed polygon - green
+                    vertexColor = 'rgba(100, 255, 100, 0.9)';
+                } else if (idx === 0) {
+                    // First vertex - red hint
+                    vertexColor = 'rgba(255, 100, 100, 0.9)';
+                } else {
+                    // Open polygon - blue
+                    vertexColor = 'rgba(100, 200, 255, 0.9)';
+                }
+                
+                ctx.fillStyle = vertexColor;
+                ctx.beginPath();
+                ctx.arc(v.x, v.y, 8, 0, Math.PI * 2);
+                ctx.fill();
+                
+                // Outline for visibility
+                ctx.strokeStyle = 'white';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+                
+                // Label
+                ctx.fillStyle = 'white';
+                ctx.font = 'bold 12px Arial';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(idx, v.x, v.y);
+            });
+            
+            // Draw proximity hint for first vertex when appropriate
+            if (vertices.length >= 3 && !isClosed) {
+                ctx.strokeStyle = 'rgba(255, 100, 100, 0.3)';
+                ctx.lineWidth = 1;
+                ctx.setLineDash([5, 5]);
+                ctx.beginPath();
+                ctx.arc(vertices[0].x, vertices[0].y, closeProximity, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+        }
+        
+        function finishPolyline() {
+            // Snap all vertices to nearest geometry vertices
+            snapVerticesToGeometry();
+            
+            console.log('Polyline complete:', {
+                closed: isClosed,
+                vertexCount: vertices.length,
+                vertices: vertices.map(v => ({
+                    worldPos: v.worldPos,
+                    snapped: v.snapped || false
+                }))
+            });
+            
+            // Polygon stays visible until manually cancelled or new polygon started
+            // Automatically show edge measurement inputs
+            setTimeout(() => {
+                showEdgeMeasurements();
+            }, 300);
+        }
+        
+        /* =====================================================
+           EDGE-BASED MEASUREMENT SYSTEM
+           
+           After polygon completion, this system:
+           1. Analyzes all polygon edges and their pixel lengths
+           2. Prompts user to measure the SHORTEST edge first
+           3. Infers all other edge lengths from that measurement
+           4. Displays all edges with editable inputs
+           5. Recalculates when user corrects any inferred value
+           ===================================================== */
+        
+        const measurementCanvas = document.getElementById('measurement-canvas');
+        const measurementCtx = measurementCanvas.getContext('2d');
+        const measurementInputsContainer = document.getElementById('measurement-inputs');
+        const resetCalibrationBtn = document.getElementById('reset-calibration-btn');
+        
+        // Edge measurement state
+        let edgeData = null;           // All edges with their data
+        let shortestEdgeIndex = null;  // Index of shortest edge
+        let currentScale = null;       // Inches per pixel
+        let measurementPhase = 'idle'; // 'idle', 'first', 'all'
+        
+        // Setup measurement canvas
+        function setupMeasurementCanvas() {
+            measurementCanvas.width = viewer.clientWidth;
+            measurementCanvas.height = viewer.clientHeight;
+        }
+        setupMeasurementCanvas();
+        window.addEventListener('resize', setupMeasurementCanvas);
+        
+        // Store 3D midpoints for edge inputs (for camera-following)
+        let edgeMidpoints3D = [];
+        
+        async function showEdgeMeasurements() {
+            console.log('📐 Showing edge measurement inputs...');
+            
+            // Get 2D screen coordinates of polygon vertices
+            const vertices2D = vertices.map(v => [v.x, v.y]);
+            
+            try {
+                // Call API to analyze polygon edges
+                const response = await fetch('/api/geometry/analyze', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ vertices: vertices2D })
+                });
+                
+                const result = await response.json();
+                
+                if (!result.success) {
+                    console.warn('⚠️ Edge analysis failed:', result.error);
+                    return;
+                }
+                
+                console.log('✓ Edges analyzed:', result);
+                edgeData = result.edges;
+                shortestEdgeIndex = result.shortest_edge_index;
+                
+                // Calculate 3D midpoints for each edge
+                calculate3DEdgeMidpoints();
+                
+                // Reset back press counter for measurement phase
+                backPressCount = 0;
+                measurementPhase = 'waiting';
+                
+                // Back button should already be visible from drawing phase
+                // Just ensure it's displayed (it won't re-flash if already visible)
+                if (resetCalibrationBtn.style.display !== 'flex') {
+                    showBackButton();
+                }
+                
+                // Create input fields for all edges (empty, waiting for first entry)
+                measurementInputsContainer.innerHTML = '';
+                for (let i = 0; i < edgeData.length; i++) {
+                    edgeData[i].inches = null;
+                    edgeData[i].locked = false;
+                    createEdgeInput(i, false);
+                }
+                
+            } catch (error) {
+                console.error('❌ Edge analysis failed:', error);
+            }
+        }
+        
+        
+        function calculate3DEdgeMidpoints() {
+            edgeMidpoints3D = [];
+            for (let i = 0; i < vertices.length; i++) {
+                const v1 = vertices[i];
+                const v2 = vertices[(i + 1) % vertices.length];
+                
+                // Calculate 3D midpoint if both vertices have world positions
+                if (v1.worldPos && v2.worldPos) {
+                    edgeMidpoints3D.push({
+                        x: (v1.worldPos.x + v2.worldPos.x) / 2,
+                        y: (v1.worldPos.y + v2.worldPos.y) / 2,
+                        z: (v1.worldPos.z + v2.worldPos.z) / 2
+                    });
+                } else {
+                    edgeMidpoints3D.push(null);
+                }
+            }
+        }
+        
+        function updateEdgeMeasurementsFromGeometry() {
+            if (!edgeData || currentScale === null) return;
+            
+            // Recalculate pixel lengths from current vertex positions
+            for (let i = 0; i < edgeData.length; i++) {
+                const v1 = vertices[i];
+                const v2 = vertices[(i + 1) % vertices.length];
+                
+                // Update edge endpoints
+                edgeData[i].start = [v1.x, v1.y];
+                edgeData[i].end = [v2.x, v2.y];
+                edgeData[i].midpoint = [(v1.x + v2.x) / 2, (v1.y + v2.y) / 2];
+                
+                // Recalculate pixel length
+                const dx = v2.x - v1.x;
+                const dy = v2.y - v1.y;
+                edgeData[i].length_pixels = Math.sqrt(dx * dx + dy * dy);
+                
+                // Recalculate inches using current scale (only for unlocked edges)
+                if (!edgeData[i].locked) {
+                    edgeData[i].inches = Math.round(edgeData[i].length_pixels * currentScale);
+                }
+            }
+            
+            // Update 3D midpoints
+            calculate3DEdgeMidpoints();
+            
+            // Update all input values and positions
+            updateAllEdgeInputValues();
+        }
+        
+        let flashTimer = null; // Track the flash timer for cleanup
+        
+        function startVertexFlashing(onComplete) {
+            // Clear any existing flash timer
+            if (flashTimer) {
+                clearInterval(flashTimer);
+                flashTimer = null;
+            }
+            
+            flashingVertices = true;
+            flashCount = 0;
+            const totalFlashes = 6;
+            const flashInterval = 150; // ms between flashes
+            
+            // Draw immediately with flash state (red on even flashCount)
+            draw();
+            
+            flashTimer = setInterval(() => {
+                flashCount++;
+                draw(); // Redraw with new flash state
+                
+                if (flashCount >= totalFlashes * 2 - 1) {
+                    // Stop flashing after 6 complete on/off cycles
+                    clearInterval(flashTimer);
+                    flashTimer = null;
+                    flashingVertices = false;
+                    draw(); // Final redraw with normal colors
+                    
+                    if (onComplete) onComplete();
+                }
+            }, flashInterval);
+        }
+        
+        function stopVertexFlashing() {
+            if (flashTimer) {
+                clearInterval(flashTimer);
+                flashTimer = null;
+            }
+            flashingVertices = false;
+            flashCount = 0;
+        }
+        
+        function createEdgeInput(edgeIndex, focusIt = false) {
+            const edge = edgeData[edgeIndex];
+            const inputId = `edge-input-${edgeIndex}`;
+            
+            // Remove existing input for this edge if present
+            const existing = document.getElementById(`edge-container-${edgeIndex}`);
+            if (existing) existing.remove();
+            
+            // Calculate edge angle (in degrees)
+            const dx = edge.end[0] - edge.start[0];
+            const dy = edge.end[1] - edge.start[1];
+            let angle = Math.atan2(dy, dx) * (180 / Math.PI);
+            
+            // Keep text readable - flip if upside down
+            if (angle > 90) angle -= 180;
+            if (angle < -90) angle += 180;
+            
+            const container = document.createElement('div');
+            container.className = 'measurement-input-container';
+            container.id = `edge-container-${edgeIndex}`;
+            container.dataset.edgeIndex = edgeIndex;
+            container.style.left = `${edge.midpoint[0]}px`;
+            container.style.top = `${edge.midpoint[1]}px`;
+            container.style.transform = `translate(-50%, -50%) rotate(${angle}deg)`;
+            
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.inputMode = 'numeric';
+            input.pattern = '[0-9]*';
+            input.maxLength = 6;
+            input.className = 'measurement-input';
+            input.id = inputId;
+            input.placeholder = 'IN';
+            
+            // Show inferred value with IN suffix or empty
+            if (edge.inches !== null && edge.inches !== undefined) {
+                const roundedValue = Math.round(parseFloat(edge.inches));
+                input.value = roundedValue + ' IN';
+                if (!edge.locked) {
+                    input.style.opacity = '0.7';
+                }
+            }
+            
+            container.appendChild(input);
+            measurementInputsContainer.appendChild(container);
+            
+            if (focusIt) {
+                setTimeout(() => {
+                    input.focus();
+                    if (input.value.includes(' IN')) {
+                        input.setSelectionRange(0, input.value.indexOf(' IN'));
+                    }
+                }, 100);
+            }
+            
+            // Handle input - numbers only, live inference
+            input.addEventListener('input', (e) => {
+                // Strip non-numeric characters
+                let value = e.target.value.replace(/[^0-9]/g, '');
+                value = value.slice(0, 3);
+                e.target.value = value;
+                
+                // Live inference - update all other edges as user types
+                const numValue = parseInt(value, 10);
+                if (!isNaN(numValue) && numValue > 0) {
+                    onEdgeMeasurementChangedLive(edgeIndex, numValue);
+                }
+            });
+            
+            // On blur, add the " IN" suffix back
+            input.addEventListener('blur', () => {
+                let value = input.value.replace(/[^0-9]/g, '');
+                if (value && !isNaN(parseInt(value, 10))) {
+                    input.value = value + ' IN';
+                    if (edgeData && edgeData[edgeIndex]) {
+                        edgeData[edgeIndex].locked = true;
+                    }
+                } else {
+                    input.value = '';
+                    input.placeholder = 'IN';
+                }
+            });
+            
+            // On focus, remove the " IN" suffix for easier editing
+            input.addEventListener('focus', () => {
+                input.style.opacity = '1';
+                if (input.value.includes(' IN')) {
+                    input.value = input.value.replace(' IN', '');
+                }
+                // Select all for easy replacement
+                setTimeout(() => input.select(), 10);
+            });
+            
+            // Enter key handling
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    input.blur();
+                }
+            });
+        }
+        
+        function onEdgeMeasurementChangedLive(edgeIndex, value) {
+            // Calculate scale from this edge
+            const edge = edgeData[edgeIndex];
+            const newScale = value / edge.length_pixels;
+            currentScale = newScale;
+            
+            // Update all other edges using the new scale (rounded to integers)
+            for (let i = 0; i < edgeData.length; i++) {
+                if (i !== edgeIndex) {
+                    edgeData[i].inches = Math.round(edgeData[i].length_pixels * newScale);
+                    edgeData[i].locked = false;
+                } else {
+                    edgeData[i].inches = value;
+                    edgeData[i].locked = true;
+                }
+            }
+            
+            // If this is the first measurement (waiting phase), show all inputs
+            if (measurementPhase === 'waiting') {
+                measurementPhase = 'all';
+            }
+            
+            // Update existing input values
+            updateAllEdgeInputValues();
+            
+            // If tiles are visible, regenerate them with new measurements
+            if (tilePatternVisible) {
+                generateTilePattern();
+            } else {
+                // Show build button after 1 second delay (clear previous timer)
+                if (tileButtonShowTimer) {
+                    clearTimeout(tileButtonShowTimer);
+                }
+                tileButtonShowTimer = setTimeout(() => {
+                    if (currentScale && isClosed && !tilePatternVisible) {
+                        showTileButton();
+                    }
+                    tileButtonShowTimer = null;
+                }, 1000);
+            }
+        }
+        
+        function updateAllEdgeInputValues() {
+            // Update just the values, not recreate the inputs
+            for (let i = 0; i < edgeData.length; i++) {
+                const input = document.getElementById(`edge-input-${i}`);
+                const container = document.getElementById(`edge-container-${i}`);
+                
+                if (input && container && edgeData[i]) {
+                    // Only update if not currently focused (user is editing)
+                    if (document.activeElement !== input) {
+                        if (edgeData[i].inches !== null && edgeData[i].inches !== undefined) {
+                            input.value = Math.round(edgeData[i].inches) + ' IN';
+                            input.style.opacity = edgeData[i].locked ? '1' : '0.7';
+                        }
+                    }
+                    
+                    // Update position based on current vertex positions
+                    const edge = edgeData[i];
+                    container.style.left = `${edge.midpoint[0]}px`;
+                    container.style.top = `${edge.midpoint[1]}px`;
+                    
+                    // Recalculate angle
+                    const dx = edge.end[0] - edge.start[0];
+                    const dy = edge.end[1] - edge.start[1];
+                    let angle = Math.atan2(dy, dx) * (180 / Math.PI);
+                    if (angle > 90) angle -= 180;
+                    if (angle < -90) angle += 180;
+                    container.style.transform = `translate(-50%, -50%) rotate(${angle}deg)`;
+                }
+            }
+        }
+        
+        async function onEdgeMeasurementChanged(edgeIndex, value) {
+            console.log(`📏 Edge ${edgeIndex} set to ${value} inches`);
+            
+            try {
+                // Call API to recalculate all edges
+                const response = await fetch('/api/geometry/calibrate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        edges: edgeData,
+                        updated_edge_index: edgeIndex,
+                        inches: value
+                    })
+                });
+                
+                const result = await response.json();
+                
+                if (result.success) {
+                    edgeData = result.edges;
+                    currentScale = result.scale_inches_per_pixel;
+                    
+                    console.log('✓ Edges recalculated:', edgeData);
+                    console.log(`  Scale: ${currentScale.toFixed(4)} inches/pixel`);
+                    
+                    // Update phase if this was first measurement
+                    if (measurementPhase === 'first') {
+                        measurementPhase = 'all';
+                    }
+                    
+                    // Refresh all inputs
+                    updateAllEdgeInputs();
+                    
+                    // Show tile button if not already showing tiles
+                    if (!tilePatternVisible) {
+                        showTileButton();
+                    }
+                    
+                } else {
+                    console.error('❌ Recalculation failed:', result.error);
+                }
+                
+            } catch (error) {
+                console.error('❌ Calibration API error:', error);
+            }
+        }
+        
+        function updateAllEdgeInputs() {
+            // Remove all existing inputs
+            measurementInputsContainer.innerHTML = '';
+            
+            // Create input for each edge
+            for (let i = 0; i < edgeData.length; i++) {
+                createEdgeInput(i, false);
+            }
+        }
+        
+        // =====================================================
+        // TILE PATTERN GENERATION
+        // =====================================================
+        
+        function findLongestParallelEdge() {
+            if (!edgeData || edgeData.length < 2) return 0;
+            
+            // Find edges that are roughly parallel (within 15 degrees)
+            const PARALLEL_THRESHOLD = 15 * (Math.PI / 180); // 15 degrees in radians
+            
+            // Calculate angle for each edge
+            const edgeAngles = edgeData.map((edge, i) => {
+                const dx = edge.end[0] - edge.start[0];
+                const dy = edge.end[1] - edge.start[1];
+                return Math.atan2(dy, dx);
+            });
+            
+            // Find the longest edge that has a parallel counterpart
+            let bestEdgeIndex = 0;
+            let bestLength = 0;
+            
+            for (let i = 0; i < edgeData.length; i++) {
+                const angle1 = edgeAngles[i];
+                
+                // Check if any other edge is roughly parallel
+                for (let j = 0; j < edgeData.length; j++) {
+                    if (i === j) continue;
+                    
+                    const angle2 = edgeAngles[j];
+                    // Angles are parallel if difference is close to 0 or PI
+                    let angleDiff = Math.abs(angle1 - angle2);
+                    if (angleDiff > Math.PI) angleDiff = 2 * Math.PI - angleDiff;
+                    if (angleDiff > Math.PI / 2) angleDiff = Math.PI - angleDiff;
+                    
+                    if (angleDiff < PARALLEL_THRESHOLD) {
+                        // Found a parallel pair, check if this is the longest
+                        const length = edgeData[i].length_pixels;
+                        if (length > bestLength) {
+                            bestLength = length;
+                            bestEdgeIndex = i;
+                        }
+                    }
+                }
+            }
+            
+            // If no parallel edges found, just use the longest edge
+            if (bestLength === 0) {
+                for (let i = 0; i < edgeData.length; i++) {
+                    if (edgeData[i].length_pixels > bestLength) {
+                        bestLength = edgeData[i].length_pixels;
+                        bestEdgeIndex = i;
+                    }
+                }
+            }
+            
+            console.log(`🔲 Alignment edge: ${bestEdgeIndex} (${Math.round(bestLength)}px, ${edgeData[bestEdgeIndex].inches} inches)`);
+            return bestEdgeIndex;
+        }
+        
+        function getPolygonBounds() {
+            if (vertices.length === 0) return { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+            
+            let minX = Infinity, minY = Infinity;
+            let maxX = -Infinity, maxY = -Infinity;
+            
+            for (const v of vertices) {
+                minX = Math.min(minX, v.x);
+                minY = Math.min(minY, v.y);
+                maxX = Math.max(maxX, v.x);
+                maxY = Math.max(maxY, v.y);
+            }
+            
+            return { minX, minY, maxX, maxY };
+        }
+        
+        function getPolygonCenter() {
+            if (vertices.length === 0) {
+                // Guard against zero-size canvas
+                const w = canvas.width || window.innerWidth;
+                const h = canvas.height || window.innerHeight;
+                return { x: w / 2, y: h / 2 };
+            }
+            
+            let sumX = 0, sumY = 0;
+            for (const v of vertices) {
+                sumX += v.x;
+                sumY += v.y;
+            }
+            return { x: sumX / vertices.length, y: sumY / vertices.length };
+        }
+        
+        function getPolygonEdgeAngles() {
+            const angles = [];
+            for (let i = 0; i < vertices.length; i++) {
+                const v1 = vertices[i];
+                const v2 = vertices[(i + 1) % vertices.length];
+                const angle = Math.atan2(v2.y - v1.y, v2.x - v1.x);
+                angles.push({ angle, edgeIndex: i });
+            }
+            return angles;
+        }
+        
+        function normalizeAngle(angle) {
+            while (angle > Math.PI) angle -= 2 * Math.PI;
+            while (angle < -Math.PI) angle += 2 * Math.PI;
+            return angle;
+        }
+        
+        function snapToEdgeAngle(rotation) {
+            const edgeAngles = getPolygonEdgeAngles();
+            
+            let bestSnap = null;
+            let bestDiff = TILE_SNAP_THRESHOLD;
+            
+            for (const { angle, edgeIndex } of edgeAngles) {
+                // Check the edge angle and perpendicular alignments
+                const anglesToCheck = [
+                    { snapAngle: angle, type: 'parallel' },
+                    { snapAngle: normalizeAngle(angle + Math.PI/2), type: 'perpendicular' },
+                    { snapAngle: normalizeAngle(angle - Math.PI/2), type: 'perpendicular' },
+                    { snapAngle: normalizeAngle(angle + Math.PI), type: 'parallel-opposite' }
+                ];
+                
+                for (const { snapAngle, type } of anglesToCheck) {
+                    const diff = Math.abs(normalizeAngle(rotation - snapAngle));
+                    
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        bestSnap = { angle: snapAngle, snapped: true, edgeIndex, type };
+                    }
+                }
+            }
+            
+            if (bestSnap) {
+                console.log(`🧲 Tiles snapped to edge ${bestSnap.edgeIndex} (${bestSnap.type})`);
+                return bestSnap;
+            }
+            
+            return { angle: rotation, snapped: false, edgeIndex: null };
+        }
+        
+        function pointInPolygon(x, y) {
+            // Ray casting algorithm
+            let inside = false;
+            const n = vertices.length;
+            
+            for (let i = 0, j = n - 1; i < n; j = i++) {
+                const xi = vertices[i].x, yi = vertices[i].y;
+                const xj = vertices[j].x, yj = vertices[j].y;
+                
+                const intersect = ((yi > y) !== (yj > y)) &&
+                    (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+                if (intersect) inside = !inside;
+            }
+            
+            return inside;
+        }
+        
+        function generateTilePattern() {
+            if (!currentScale || !edgeData || edgeData.length === 0) {
+                console.error('❌ Cannot generate tiles - no calibration data');
+                return;
+            }
+            
+            console.log('🔲 Generating tile pattern (virtual grid)...');
+            
+            // Find alignment edge (longest with parallel counterpart)
+            alignmentEdgeIndex = findLongestParallelEdge();
+            const alignEdge = edgeData[alignmentEdgeIndex];
+            
+            // Calculate and store tile dimensions (used by draw() for virtual grid)
+            tileSizePixels = TILE_SIZE_INCHES / currentScale;
+            const tileSpacingPixels = TILE_SPACING_INCHES / currentScale;
+            tileStepPixels = tileSizePixels + tileSpacingPixels;
+            
+            console.log(`  Tile size: ${tileSizePixels.toFixed(1)}px (${TILE_SIZE_INCHES}")`);
+            console.log(`  Tile spacing: ${tileSpacingPixels.toFixed(1)}px (${TILE_SPACING_INCHES}")`);
+            
+            // Calculate alignment angle from the edge
+            const dx = alignEdge.end[0] - alignEdge.start[0];
+            const dy = alignEdge.end[1] - alignEdge.start[1];
+            const baseAngle = Math.atan2(dy, dx);
+            tileRotation = baseAngle;
+            
+            // Reset offsets
+            tileOffsetX = 0;
+            tileOffsetY = 0;
+            
+            console.log(`✓ Virtual tile grid initialized - rotation: ${(baseAngle * 180 / Math.PI).toFixed(1)}°`);
+            
+            tilePatternVisible = true;
+            hideTileButton();
+            draw();
+        }
+        
+        function positionTileButton() {
+            if (!isClosed || !currentScale || tilePatternVisible) {
+                generateTilesBtn.style.display = 'none';
+                return;
+            }
+            
+            const center = getPolygonCenter();
+            const screenCenterX = canvas.width / 2;
+            const screenCenterY = canvas.height / 2;
+            
+            // Button dimensions
+            const btnSize = 56;
+            const margin = 20;
+            
+            // Check if polygon is centered (within 100px of center)
+            const distFromCenter = Math.sqrt(
+                Math.pow(center.x - screenCenterX, 2) + 
+                Math.pow(center.y - screenCenterY, 2)
+            );
+            
+            let btnX, btnY;
+            
+            if (distFromCenter < 100) {
+                // Polygon is centered - place button at polygon center
+                btnX = center.x - btnSize / 2;
+                btnY = center.y - btnSize / 2;
+            } else {
+                // Polygon is off-center - place button on opposite side
+                // Find which edge of screen the polygon is closest to
+                const leftDist = center.x;
+                const rightDist = canvas.width - center.x;
+                const topDist = center.y;
+                const bottomDist = canvas.height - center.y;
+                
+                // Place button on the opposite side from the polygon
+                if (Math.min(leftDist, rightDist) < Math.min(topDist, bottomDist)) {
+                    // Polygon is closer to left/right edge
+                    if (leftDist < rightDist) {
+                        // Polygon on left, button on right
+                        btnX = canvas.width - btnSize - margin;
+                        btnY = center.y - btnSize / 2;
+                    } else {
+                        // Polygon on right, button on left
+                        btnX = margin;
+                        btnY = center.y - btnSize / 2;
+                    }
+                } else {
+                    // Polygon is closer to top/bottom edge
+                    if (topDist < bottomDist) {
+                        // Polygon on top, button on bottom
+                        btnX = center.x - btnSize / 2;
+                        btnY = canvas.height - btnSize - margin;
+                    } else {
+                        // Polygon on bottom, button on top
+                        btnX = center.x - btnSize / 2;
+                        btnY = margin;
+                    }
+                }
+            }
+            
+            // Clamp to screen bounds
+            btnX = Math.max(margin, Math.min(canvas.width - btnSize - margin, btnX));
+            btnY = Math.max(margin, Math.min(canvas.height - btnSize - margin, btnY));
+            
+            // Avoid overlap with back button (top-right corner)
+            const backBtnX = canvas.width - btnSize - margin;
+            const backBtnY = margin;
+            if (Math.abs(btnX - backBtnX) < btnSize + 10 && Math.abs(btnY - backBtnY) < btnSize + 10) {
+                btnY = backBtnY + btnSize + 20;
+            }
+            
+            generateTilesBtn.style.left = `${btnX}px`;
+            generateTilesBtn.style.top = `${btnY}px`;
+            generateTilesBtn.style.display = 'flex';
+        }
+        
+        function showTileButton() {
+            generateTilesBtn.style.display = 'flex';
+            generateTilesBtn.classList.add('showing');
+            setTimeout(() => {
+                generateTilesBtn.classList.remove('showing');
+            }, 600);
+            positionTileButton();
+        }
+        
+        function hideTileButton() {
+            generateTilesBtn.style.display = 'none';
+            generateTilesBtn.classList.remove('showing');
+        }
+        
+        function clearTilePattern() {
+            tilePatternVisible = false;
+            tileSizePixels = 0;
+            tileStepPixels = 0;
+            tileOffsetX = 0;
+            tileOffsetY = 0;
+            tileRotation = 0;
+            alignmentEdgeIndex = null;
+            tileSnappedToEdge = null;
+            isDraggingTiles = false;
+            isRotatingTiles = false;
+            
+            // Show the tile button again if we still have measurements
+            if (currentScale && isClosed) {
+                showTileButton();
+                // Ensure measurement inputs are visible
+                updateAllEdgeInputs();
+            }
+            
+            draw();
+        }
+        
+        // Generate tiles button handler
+        generateTilesBtn.addEventListener('click', () => {
+            console.log('🔲 Generate tiles button clicked');
+            generateTilePattern();
+        });
+        
+        function handleBackButton() {
+            // DRAWING PHASE: Remove last vertex one at a time
+            if (polylineActive && !isClosed && vertices.length > 0) {
+                console.log('🔄 Back pressed during drawing: Removing last vertex...');
+                
+                // Remove the last vertex
+                vertices.pop();
+                
+                if (vertices.length === 0) {
+                    // No more vertices - fully reset to idle state
+                    // cancelPolyline() handles all cleanup including hiding the button
+                    console.log('✓ All vertices removed - returning to idle');
+                    cancelPolyline();
+                } else {
+                    // Still have vertices - redraw
+                    draw();
+                    scheduleRender();
+                    console.log(`✓ Removed vertex - ${vertices.length} remaining`);
+                }
+                return;
+            }
+            
+            // TILE PATTERN PHASE: First back removes tiles but keeps polygon
+            if (tilePatternVisible) {
+                console.log('🔄 Back pressed: Removing tile pattern...');
+                // Cancel any active tile gestures first
+                if (isDraggingTiles) {
+                    isDraggingTiles = false;
+                }
+                if (isRotatingTiles) {
+                    isRotatingTiles = false;
+                }
+                if (tileLongPressTimer) {
+                    clearTimeout(tileLongPressTimer);
+                    tileLongPressTimer = null;
+                }
+                clearTilePattern();
+                console.log('✓ Tiles removed - polygon and measurements preserved');
+                return;
+            }
+            
+            // MEASUREMENT PHASE: Two-stage back (clear measurements, then erase polygon)
+            backPressCount++;
+            
+            if (backPressCount === 1) {
+                // FIRST BACK: Clear measurement values but keep empty inputs visible
+                console.log('🔄 Back pressed (1): Clearing measurements...');
+                
+                // Stop any ongoing flash animation
+                stopVertexFlashing();
+                
+                // Hide tile button if visible
+                hideTileButton();
+                
+                // Clear calibration state
+                currentScale = null;
+                shortestEdgeIndex = null;
+                measurementPhase = 'waiting';
+                
+                // Clear all edge values but keep inputs visible
+                if (edgeData) {
+                    for (let i = 0; i < edgeData.length; i++) {
+                        edgeData[i].inches = null;
+                        edgeData[i].locked = false;
+                        const input = document.getElementById(`edge-input-${i}`);
+                        if (input) {
+                            input.value = '';
+                            input.placeholder = 'IN';
+                            input.style.opacity = '1';
+                        }
+                    }
+                }
+                
+                // Redraw the polygon (still visible, editable)
+                draw();
+                
+                console.log('✓ Measurements cleared - tap again to erase polygon');
+                
+            } else {
+                // SECOND BACK: Erase everything
+                // cancelPolyline() handles all cleanup including hiding the button
+                console.log('🔄 Back pressed (2): Erasing polygon completely...');
+                cancelPolyline();
+                console.log('✓ Polygon erased - double-tap to start new polygon');
+            }
+        }
+        
+        function showBackButton() {
+            resetCalibrationBtn.style.display = 'flex';
+            resetCalibrationBtn.classList.add('showing');
+            // Remove animation class after it plays
+            setTimeout(() => {
+                resetCalibrationBtn.classList.remove('showing');
+            }, 600);
+        }
+        
+        function hideBackButton() {
+            resetCalibrationBtn.style.display = 'none';
+            resetCalibrationBtn.classList.remove('showing');
+        }
+        
+        // Reset button handler - two-stage
+        resetCalibrationBtn.addEventListener('click', handleBackButton);
+        
+        function cancelPolyline() {
+            stopVertexFlashing();
+            polylineActive = false;
+            vertices = [];
+            isClosed = false;
+            backPressCount = 0;
+            edgeData = null;
+            shortestEdgeIndex = null;
+            currentScale = null;
+            measurementPhase = 'idle';
+            measurementInputsContainer.innerHTML = '';
+            canvas.style.display = 'none';
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // Clear tile pattern state
+            tilePatternVisible = false;
+            tileSizePixels = 0;
+            tileStepPixels = 0;
+            tileOffsetX = 0;
+            tileOffsetY = 0;
+            tileRotation = 0;
+            alignmentEdgeIndex = null;
+            tileSnappedToEdge = null;
+            
+            // Clear any pending timers
+            if (tileButtonShowTimer) {
+                clearTimeout(tileButtonShowTimer);
+                tileButtonShowTimer = null;
+            }
+            isDraggingTiles = false;
+            isRotatingTiles = false;
+            
+            // Always hide back button and tile button when cancelling
+            hideBackButton();
+            hideTileButton();
+        }
+        
+        // Override all gesture functionality
+        document.addEventListener('gesturestart', (e) => e.preventDefault(), false);
+        document.addEventListener('gesturechange', (e) => e.preventDefault(), false);
+        document.addEventListener('gestureend', (e) => e.preventDefault(), false);
+        document.addEventListener('contextmenu', (e) => e.preventDefault(), false);
+        
+        viewer.addEventListener('touchmove', (e) => {
+            if (e.touches.length > 1) e.preventDefault();
+        }, false);
+        viewer.addEventListener('wheel', (e) => {
+            if (e.ctrlKey) e.preventDefault();
+        }, false);
+        
+        // Prevent default touch behaviors
+        ['pointerdown', 'touchstart', 'touchend', 'touchmove', 'pointermove'].forEach(event => {
+            viewer.addEventListener(event, (e) => {
+                if (e.type === 'touchmove' && e.touches.length > 1) {
+                    e.preventDefault();
+                }
+            }, { passive: false });
+        });
+        
+        viewer.addEventListener('load', async () => {
+            // Initialize Three.js scene access
+            await initializeThreeJSScene();
+            
+            console.log('Model loaded, initializing camera...');
+            
+            // Initialize camera from model-viewer's parameters
+            initializeCameraFromViewer();
+            
+            console.log('✓ Panorama viewer ready - event-driven rendering active');
+        });
+        
+        function parseFieldOfView(fovString) {
+            // Parse FOV string like "45deg" to numeric degrees
+            if (typeof fovString === 'number') return fovString;
+            if (typeof fovString === 'string') {
+                const match = fovString.match(/(\d+\.?\d*)/);
+                if (match) {
+                    const fov = parseFloat(match[1]);
+                    if (!isNaN(fov) && fov > 0) return fov;
+                }
+            }
+            return 45; // default fallback
+        }
+        
+        function initializeCameraFromViewer() {
+            try {
+                const orbit = viewer.getCameraOrbit();
+                const target = viewer.getCameraTarget();
+                
+                if (!orbit || !target) {
+                    console.error('Cannot initialize camera - orbit/target not available');
+                    return;
+                }
+                
+                // Parse FOV from model-viewer (returns string like "45deg")
+                const rawFOV = viewer.getFieldOfView();
+                const fov = parseFieldOfView(rawFOV);
+                
+                // Create a PerspectiveCamera matching model-viewer's setup
+                threeCamera = new THREE.PerspectiveCamera(
+                    fov,
+                    viewer.clientWidth / viewer.clientHeight,
+                    0.1,
+                    100
+                );
+                
+                // Position camera based on orbit
+                const theta = orbit.theta;
+                const phi = orbit.phi;
+                const radius = 0.5; // locked radius
+                
+                threeCamera.position.set(
+                    radius * Math.sin(phi) * Math.sin(theta),
+                    radius * Math.cos(phi),
+                    radius * Math.sin(phi) * Math.cos(theta)
+                );
+                threeCamera.lookAt(target.x, target.y, target.z);
+                threeCamera.updateMatrixWorld();
+                
+                console.log('✓ Camera initialized from model-viewer parameters');
+                console.log('Camera FOV:', threeCamera.fov, '(parsed from', rawFOV + '), Aspect:', threeCamera.aspect);
+                
+                // Defensive check for NaN
+                if (isNaN(threeCamera.fov) || isNaN(threeCamera.aspect)) {
+                    console.error('❌ Invalid camera parameters detected! FOV:', threeCamera.fov, 'Aspect:', threeCamera.aspect);
+                }
+                
+            } catch (e) {
+                console.error('Error initializing camera:', e);
+            }
+        }
+        
+        function updateCameraFromOrbit() {
+            if (!threeCamera) return;
+            
+            const orbit = viewer.getCameraOrbit();
+            const target = viewer.getCameraTarget();
+            
+            if (!orbit || !target) return;
+            
+            const theta = orbit.theta;
+            const phi = orbit.phi;
+            const radius = 0.5; // locked radius
+            
+            // Update position
+            threeCamera.position.set(
+                radius * Math.sin(phi) * Math.sin(theta),
+                radius * Math.cos(phi),
+                radius * Math.sin(phi) * Math.cos(theta)
+            );
+            threeCamera.lookAt(target.x, target.y, target.z);
+            
+            // Sync FOV with model-viewer (parse the string!)
+            const rawFOV = viewer.getFieldOfView();
+            const viewerFOV = parseFieldOfView(rawFOV);
+            
+            // Only update if FOV changed significantly and is valid
+            if (viewerFOV && !isNaN(viewerFOV) && Math.abs(threeCamera.fov - viewerFOV) > 0.1) {
+                threeCamera.fov = viewerFOV;
+                threeCamera.updateProjectionMatrix();
+            }
+            
+            // Update aspect ratio if viewer size changed
+            const newAspect = viewer.clientWidth / viewer.clientHeight;
+            if (!isNaN(newAspect) && Math.abs(threeCamera.aspect - newAspect) > 0.01) {
+                threeCamera.aspect = newAspect;
+                threeCamera.updateProjectionMatrix();
+                console.log('✓ Camera aspect updated:', newAspect);
+            }
+            
+            threeCamera.updateMatrixWorld();
+        }
+        
+        // Handle viewport resize/orientation changes
+        window.addEventListener('resize', () => {
+            setupCanvas();
+            if (threeCamera) {
+                updateCameraFromOrbit();
+                console.log('✓ Camera updated after resize');
+            }
+            scheduleRender();
+        });
+        
+        // Listen for model-viewer camera changes and trigger redraw
+        // Also enforce zoom lock at 0.5m radius
+        viewer.addEventListener('camera-change', () => {
+            const orbit = viewer.getCameraOrbit();
+            if (orbit && Math.abs(orbit.radius - 0.5) > 0.01) {
+                viewer.setCameraOrbit(orbit.theta, orbit.phi, 0.5);
+            }
+            scheduleRender();
+        });
+        
+        /*
+            VERTEX EXTRACTION PIPELINE (Critical for UV Mapping):
+            
+            Why We Load the GLB File:
+            The GLB file (/glb_viewer/static_photosphere) contains an icosphere mesh with 40,962 vertices
+            generated by trimesh in glb_generator.py. Each vertex has:
+            1. 3D position (x, y, z) on the sphere surface
+            2. UV coordinates (u, v) that map to the equirectangular panorama texture
+            
+            Why Simple Raycasting Won't Work:
+            We can't just raycast to a generic sphere because:
+            - The control points need to snap to the EXACT vertices of the displayed mesh
+            - These vertices carry UV coordinates that tie to specific texture locations
+            - The polyline tool needs these UV coords to know where on the panorama the line is drawn
+            - Later features (measurements, tile patterns) depend on accurate UV mapping
+            
+            The Process:
+            1. GLTFLoader reads the binary GLB file
+            2. Extracts the icosphere mesh geometry
+            3. Applies world transforms (position, rotation, scale)
+            4. Stores all 40,962 vertices with their UV coordinates
+            5. Raycaster uses these for nearest-vertex snapping
+        */
+        async function initializeThreeJSScene() {
+            return new Promise(async (resolveInit, rejectInit) => {
+                try {
+                    // Wait for THREE and GLTFLoader to be available globally
+                    // (loaded via ES6 module imports in the <head>)
+                    while (!window.THREE || !window.GLTFLoader) {
+                        console.log('Waiting for Three.js libraries to load...');
+                        await new Promise(resolve => setTimeout(resolve, 100));
+                    }
+                    
+                    console.log('Starting GLB vertex extraction...');
+                    console.log('window.THREE available:', !!window.THREE);
+                    console.log('window.GLTFLoader available:', !!window.GLTFLoader);
+                    
+                    // Initialize raycaster for screen-to-3D conversion
+                    // This converts 2D tap coordinates to 3D sphere intersections
+                    raycaster = new window.THREE.Raycaster();
+                    console.log('✓ Raycaster created successfully');
+                    
+                    // Create GLTFLoader instance using the globally exposed class
+                    const loader = new window.GLTFLoader();
+                    console.log('✓ GLTFLoader instance created, about to call loader.load()');
+                    
+                    // Load the GLB file that model-viewer is also displaying
+                    // This is the same file at /glb_viewer/static_photosphere
+                    console.log('Calling loader.load() with path: /glb_viewer/static_photosphere');
+                    loader.load(
+                    '/glb_viewer/static_photosphere',
+                    
+                    // SUCCESS CALLBACK: GLB loaded successfully
+                    (gltf) => {
+                        console.log('✓ GLB file loaded successfully');
+                        
+                        // Traverse the scene graph to find the icosphere mesh
+                        // The GLB may contain multiple objects, we need the one with geometry
+                        gltf.scene.traverse((object) => {
+                            if (object.isMesh && object.geometry && object.geometry.attributes.position) {
+                                console.log('✓ Found icosphere mesh in GLB scene');
+                                
+                                // Clone geometry to avoid modifying the original
+                                const geometry = object.geometry.clone();
+                                
+                                // Apply world matrix transforms (position, rotation, scale)
+                                // This ensures vertices are in the same coordinate space as model-viewer
+                                geometry.applyMatrix4(object.matrixWorld);
+                                
+                                // Extract vertex positions from the geometry buffer
+                                const positions = geometry.attributes.position.array;
+                                
+                                // Convert flat array [x1,y1,z1, x2,y2,z2, ...] to Vector3 objects
+                                sphereVertices = [];
+                                for (let i = 0; i < positions.length; i += 3) {
+                                    sphereVertices.push(new window.THREE.Vector3(
+                                        positions[i],      // x
+                                        positions[i + 1],  // y
+                                        positions[i + 2]   // z
+                                    ));
+                                }
+                                
+                                console.log(`✓ Extracted ${sphereVertices.length} vertices from icosphere`);
+                                console.log('✓ Vertex snapping system ready with UV-mapped geometry');
+                                
+                                // Set readiness flag - polyline tool can now accept interactions
+                                threeJSReady = true;
+                                console.log('✓ Three.js scene ready, polyline tool enabled');
+                                
+                                // Fade out the splash screen - panorama viewer is ready
+                                hideSplashScreen();
+                                
+                                // Resolve the promise - initialization complete
+                                resolveInit();
+                            }
+                        });
+                    },
+                    
+                    // PROGRESS CALLBACK: Track loading progress (optional)
+                    (xhr) => {
+                        const percentComplete = (xhr.loaded / xhr.total) * 100;
+                        if (percentComplete % 25 === 0 || percentComplete === 100) {
+                            console.log(`GLB vertex extraction: ${Math.round(percentComplete)}%`);
+                        }
+                    },
+                    
+                    // ERROR CALLBACK: Handle loading failures
+                    (error) => {
+                        console.error('❌ Failed to load GLB for vertex extraction:', error);
+                        console.error('Polyline tool will not function without vertex data');
+                        rejectInit(error);
+                    }
+                );
+                    
+                } catch (error) {
+                    console.error('❌ Failed to initialize vertex system:', error);
+                    rejectInit(error);
+                }
+            });
+        }
+        
+        /*
+            RAYCASTING: SCREEN TO 3D CONVERSION (Critical for Control Point Placement):
+            
+            Purpose: Convert 2D screen tap coordinates to 3D positions on the sphere surface.
+            This is the foundation of the polyline tool - without accurate raycasting, control
+            points would appear in wrong locations or not at all.
+            
+            Process:
+            1. Tap occurs at screen coordinates (screenX, screenY) in pixels
+            2. Convert to Normalized Device Coordinates (NDC) range [-1, 1]
+            3. Cast ray from camera position through the NDC point
+            4. Find where ray intersects the unit sphere (radius 1.0)
+            5. Return 3D intersection point for vertex snapping
+            
+            Coordinate Systems:
+            - Screen: Pixels from top-left (e.g., 320px, 480px)
+            - NDC: Normalized -1 to 1 (e.g., 0.5, -0.3)
+            - 3D World: Cartesian coordinates on sphere (e.g., 0.7, -0.2, 0.68)
+            
+            Why We Need the Camera:
+            The ray direction depends on camera position and orientation. As the user
+            rotates the view, the same screen point maps to different 3D locations.
+            This is why we sync threeCamera with model-viewer's camera state.
+        */
+        function screenToWorld3D(screenX, screenY) {
+            if (!raycaster) {
+                console.warn('Raycaster not initialized yet');
+                return null;
+            }
+            
+            // CRITICAL: Force immediate camera sync before raycasting
+            // Without this, raycaster uses stale camera position after rotation
+            updateCameraFromOrbit();
+            
+            // Log camera state for debugging
+            if (threeCamera) {
+                const orbit = viewer.getCameraOrbit();
+                console.log('📷 Camera sync for raycasting - Position:', {
+                    x: threeCamera.position.x.toFixed(3),
+                    y: threeCamera.position.y.toFixed(3),
+                    z: threeCamera.position.z.toFixed(3)
+                }, 'Orbit:', {
+                    theta: orbit.theta.toFixed(3),
+                    phi: orbit.phi.toFixed(3)
+                });
+            }
+            
+            // Emergency fallback: create camera if not already initialized
+            // This shouldn't happen normally but provides resilience
+            if (!threeCamera) {
+                console.warn('Camera not ready - attempting to build from orbit...');
+                try {
+                    const orbit = viewer.getCameraOrbit();
+                    const target = viewer.getCameraTarget();
+                    
+                    if (orbit && target) {
+                        // Create camera matching model-viewer's current state
+                        threeCamera = new THREE.PerspectiveCamera(
+                            45,
+                            viewer.clientWidth / viewer.clientHeight,
+                            0.1,
+                            100
+                        );
+                        
+                        // Convert spherical coordinates to Cartesian position
+                        const theta = orbit.theta;
+                        const phi = orbit.phi;
+                        const radius = 0.5; // Camera locked at 0.5m from origin
+                        
+                        threeCamera.position.set(
+                            radius * Math.sin(phi) * Math.sin(theta),
+                            radius * Math.cos(phi),
+                            radius * Math.sin(phi) * Math.cos(theta)
+                        );
+                        threeCamera.lookAt(target.x, target.y, target.z);
+                        threeCamera.updateMatrixWorld();
+                        
+                        console.log('✓ Emergency camera created from orbit');
+                    } else {
+                        console.error('Cannot create camera - orbit/target not available');
+                        return null;
+                    }
+                } catch (e) {
+                    console.error('Emergency camera creation failed:', e);
+                    return null;
+                }
+            }
+            
+            try {
+                // STEP 1: Convert screen pixels to Normalized Device Coordinates (NDC)
+                // NDC range is [-1, 1] where (0, 0) is center of screen
+                const rect = viewer.getBoundingClientRect();
+                const mouse = new THREE.Vector2();
+                mouse.x = ((screenX - rect.left) / rect.width) * 2 - 1;  // Left = -1, Right = +1
+                mouse.y = -((screenY - rect.top) / rect.height) * 2 + 1; // Top = +1, Bottom = -1
+                
+                // STEP 2: Ensure camera matrices are up to date
+                threeCamera.updateMatrixWorld();
+                
+                // STEP 3: Create ray from camera through the NDC point
+                // This ray extends from camera position infinitely through the tapped point
+                raycaster.setFromCamera(mouse, threeCamera);
+                
+                // STEP 4: Test intersection with unit sphere (radius 1.0, centered at origin)
+                // The icosphere mesh lives on this sphere surface
+                const sphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1.0);
+                const intersectionPoint = new THREE.Vector3();
+                
+                // STEP 5: Return intersection point if ray hits sphere
+                if (raycaster.ray.intersectSphere(sphere, intersectionPoint)) {
+                    console.log('✓ Screen to 3D successful - Screen:', screenX.toFixed(0), screenY.toFixed(0), 
+                               '→ 3D:', {
+                                   x: intersectionPoint.x.toFixed(3),
+                                   y: intersectionPoint.y.toFixed(3),
+                                   z: intersectionPoint.z.toFixed(3)
+                               });
+                    return intersectionPoint;
+                }
+                
+                console.warn('Ray did not intersect sphere for screen position', screenX, screenY, 'NDC:', mouse);
+                return null;
+                
+            } catch (error) {
+                console.error('Screen to 3D conversion failed:', error);
+                return null;
+            }
+        }
+        
+        /*
+            NEAREST VERTEX SEARCH (Brute-Force Spatial Query):
+            
+            Purpose: Given a continuous 3D point on the sphere, find the closest discrete
+            vertex from the icosphere geometry (40,962 vertices).
+            
+            Algorithm: Brute-force linear search
+            - Iterate through all vertices
+            - Calculate Euclidean distance from query point to each vertex
+            - Track minimum distance and corresponding vertex
+            - Return vertex with smallest distance
+            
+            Complexity: O(n) where n = 40,962 vertices
+            Performance: ~0.1ms on modern hardware (acceptable for single-tap events)
+            
+            Optimization Note: Could use spatial indexing (KD-tree, octree) for O(log n)
+            lookup, but unnecessary for current vertex count and tap frequency.
+            
+            Input: worldPoint (Vector3) - continuous 3D position from raycasting
+            Output: nearestVertex (Vector3) - closest discrete vertex from icosphere
+        */
+        function findNearestVertex(worldPoint) {
+            if (!sphereVertices || sphereVertices.length === 0) {
+                console.warn('Sphere vertices not available for snapping');
+                return null;
+            }
+            
+            let nearestVertex = null;
+            let minDistance = Infinity;
+            
+            // Linear search through all vertices to find closest match
+            // The vertices are in world space (transforms already applied during GLB load)
+            for (let i = 0; i < sphereVertices.length; i++) {
+                const vertex = sphereVertices[i];
+                
+                // Calculate Euclidean distance: sqrt((x2-x1)² + (y2-y1)² + (z2-z1)²)
+                const distance = worldPoint.distanceTo(vertex);
+                
+                if (distance < minDistance) {
+                    minDistance = distance;
+                    nearestVertex = vertex.clone(); // Clone to avoid reference issues
+                }
+            }
+            
+            if (nearestVertex) {
+                console.log(`Found nearest vertex at distance: ${minDistance.toFixed(6)}`);
+            }
+            
+            return nearestVertex;
+        }
+        
+        function worldToScreen(worldPoint) {
+            if (!threeCamera) {
+                console.warn('Camera not ready for projection');
+                return null;
+            }
+            
+            try {
+                const rect = viewer.getBoundingClientRect();
+                
+                // Use Three.js built-in projection
+                const vector = worldPoint.clone();
+                vector.project(threeCamera);
+                
+                // Convert from NDC to screen coordinates
+                const x = (vector.x + 1) / 2 * rect.width;
+                const y = -(vector.y - 1) / 2 * rect.height;
+                
+                return { x, y };
+                
+            } catch (error) {
+                console.error('World to screen conversion failed:', error);
+                return null;
+            }
+        }
+        
+        /*
+            VERTEX SNAPPING (UV Mapping Alignment):
+            
+            Purpose: Snap control points from arbitrary 3D positions to the exact vertices
+            of the loaded icosphere geometry. This ensures UV coordinate accuracy.
+            
+            Why This Matters:
+            - The icosphere has 40,962 vertices, each with specific UV coordinates
+            - When user taps, raycasting gives a continuous 3D point on the sphere
+            - We need to find the nearest discrete vertex from the loaded GLB geometry
+            - This vertex carries UV data that ties the polyline to the panorama texture
+            
+            Process for Each Control Point:
+            1. Convert canvas position to screen coordinates
+            2. Raycast to get 3D intersection on sphere (continuous point)
+            3. Search through all 40,962 vertices to find nearest one (discrete point)
+            4. Replace continuous point with nearest vertex (snapping)
+            5. Project back to screen to update 2D canvas position
+            
+            Result: Control points now sit exactly on icosphere vertices with valid UV coords.
+        */
+        function snapVerticesToGeometry() {
+            if (!sphereVertices || sphereVertices.length === 0 || vertices.length === 0) {
+                console.warn('Cannot snap vertices: geometry not ready');
+                return;
+            }
+            
+            console.log(`Snapping ${vertices.length} vertices to nearest geometry positions...`);
+            console.log(`Searching through ${sphereVertices.length} icosphere vertices`);
+            
+            // For each polyline control point, snap to nearest icosphere vertex
+            vertices.forEach((v, idx) => {
+                // STEP 1: Convert canvas coordinates to screen coordinates
+                const rect = canvas.getBoundingClientRect();
+                const screenX = rect.left + v.x;
+                const screenY = rect.top + v.y;
+                
+                // STEP 2: Raycast to get 3D intersection (continuous point on sphere)
+                const intersection = screenToWorld3D(screenX, screenY);
+                
+                if (intersection) {
+                    // STEP 3: Find nearest discrete vertex from loaded GLB geometry
+                    const nearestVertex = findNearestVertex(intersection);
+                    
+                    if (nearestVertex) {
+                        // STEP 4: Project snapped 3D vertex back to 2D screen
+                        const screenPos = worldToScreen(nearestVertex);
+                        
+                        if (screenPos) {
+                            // STEP 5: Update control point with snapped position
+                            v.x = screenPos.x;
+                            v.y = screenPos.y;
+                            v.worldPos = nearestVertex;
+                            v.snapped = true;
+                            console.log(`✓ Vertex ${idx} snapped (distance to nearest: ${nearestVertex.distanceToSquared(intersection).toFixed(6)})`);
+                        }
+                    }
+                } else {
+                    console.warn(`❌ Failed to raycast for vertex ${idx}`);
+                }
+            });
+            
+            // Redraw polyline with snapped positions
+            draw();
+            console.log('✓ All vertices snapped to icosphere geometry');
+        }
+    </script>
+</body>
+</html>

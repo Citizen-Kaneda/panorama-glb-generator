@@ -1,0 +1,13 @@
+Flask==2.3.2
+Werkzeug==2.3.6
+opencv-python==4.8.0.76
+numpy==1.24.3
+Pillow==10.0.0
+trimesh==3.21.5
+shapely==2.0.1
+scipy==1.11.2
+gltflib==0.6.7
+gunicorn==21.2.0
+psycopg2-binary==2.9.7
+Flask-SQLAlchemy==3.0.5
+SQLAlchemy==2.0.21

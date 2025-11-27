@@ -1,0 +1,23 @@
+{
+  "name": "stone_set_1",
+  "description": "Outdoor stone and concrete surface textures",
+  "version": "1.0.0",
+  "tile_size_inches": 24,
+  "tile_spacing_inches": 0.1875,
+  "textures": [
+    {
+      "id": "texture_001",
+      "filename": "texture_001.jpg",
+      "original": "originals/texture_001.png",
+      "dimensions": {"width": 256, "height": 256}
+    },
+    {
+      "id": "texture_002",
+      "filename": "texture_002.jpg",
+      "original": "originals/texture_002.png",
+      "dimensions": {"width": 256, "height": 256}
+    }
+  ],
+  "created": "2024-11-27",
+  "author": "Tyler Wallus Creations"
+}
